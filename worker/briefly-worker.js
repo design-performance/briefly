@@ -565,6 +565,7 @@ async function acaoSignup(env, { email, device, ref }) {
       `INSERT INTO usuarios (email, codigo, plano, creditos, expira_em, devices, status, total_gerado, criado_em, atualizado_em, device_origem, origem)
        VALUES (?, ?, 'free', 5, ?, '', 'ativo', 0, ?, ?, ?, ?)`
     ).bind(e, codigo, daquiAUmAno(), agora, agora, dev, String(ref || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 40) || null).run();
+    await demoVincular(env, devLimpo(dev), codigo);
     u = await porEmail(env.DB, e);
     primeiroAcesso = true;
   }
@@ -584,6 +585,71 @@ async function acaoSignup(env, { email, device, ref }) {
   });
 
   return json({ ok: true, novo: primeiroAcesso });
+}
+
+
+// ---------- Proposta sem cadastro (demonstração) ----------
+// A pessoa gera UMA proposta sem email. Para baixar o PDF ou enviar o link,
+// ela se cadastra; a proposta vai junto para a conta e conta como 1 das 5 grátis.
+const DEMO_POR_IP_DIA = 3;
+let demoTabelaOk = false;
+async function demoTabela(env) {
+  if (demoTabelaOk) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS demos (device TEXT PRIMARY KEY, ip TEXT, criado_em INTEGER, item TEXT, codigo TEXT, estado TEXT)').run();
+  demoTabelaOk = true;
+}
+function devLimpo(d) { return String(d || '').replace(/[^0-9a-z_-]/gi, '').slice(0, 64); }
+async function acaoGenerateDemo(env, payload) {
+  const msg = String(payload.clientMessage || '').trim();
+  if (msg.length < 20) return json({ error: 'Briefing muito curto para gerar uma proposta.' }, 400);
+  if (msg.length > 8000) return json({ error: 'Briefing muito longo. Resuma o essencial do pedido.' }, 400);
+  const dev = devLimpo(payload.device);
+  if (!dev) return json({ error: 'Recarregue a página e tente de novo.' }, 400);
+  await demoTabela(env);
+  const ja = await env.DB.prepare('SELECT estado FROM demos WHERE device = ?').bind(dev).first();
+  if (ja && ja.estado !== 'erro') return json({ error: 'Você já gerou a proposta de teste. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 409);
+  const ip = String(payload._ip || '');
+  const desde = Math.floor(Date.now() / 1000) - 86400;
+  if (ip) {
+    const n = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE ip = ? AND criado_em > ? AND estado != 'erro'").bind(ip, desde).first();
+    if (n && n.n >= DEMO_POR_IP_DIA) return json({ error: 'Muitos testes nesta rede hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
+  }
+  const agora = Math.floor(Date.now() / 1000);
+  await env.DB.prepare("INSERT INTO demos (device, ip, criado_em, estado) VALUES (?, ?, ?, 'gerando') ON CONFLICT(device) DO UPDATE SET ip = excluded.ip, criado_em = excluded.criado_em, estado = 'gerando'").bind(dev, ip, agora).run();
+  try {
+    const r = await gerarProposta(env, payload, msg);
+    await env.DB.prepare('UPDATE demos SET estado = ? WHERE device = ?').bind(r.status === 200 ? 'gerada' : 'erro', dev).run();
+    return r;
+  } catch (e) {
+    await env.DB.prepare("UPDATE demos SET estado = 'erro' WHERE device = ?").bind(dev).run();
+    throw e;
+  }
+}
+async function acaoDemoGuardar(env, { device, item }) {
+  const dev = devLimpo(device);
+  if (!dev || !item || typeof item !== 'object') return json({ ok: false });
+  const txt = JSON.stringify(item);
+  if (txt.length > 60000) return json({ ok: false });
+  await demoTabela(env);
+  await env.DB.prepare("UPDATE demos SET item = ? WHERE device = ? AND estado = 'gerada' AND codigo IS NULL").bind(txt, dev).run();
+  return json({ ok: true });
+}
+// No cadastro: a proposta de teste vira 1 das 5 grátis e entra no histórico da conta.
+async function demoVincular(env, dev, codigo) {
+  if (!dev) return;
+  await demoTabela(env);
+  const d = await env.DB.prepare("SELECT item FROM demos WHERE device = ? AND estado = 'gerada' AND codigo IS NULL").bind(dev).first();
+  if (!d) return;
+  const agora = new Date().toISOString();
+  await env.DB.prepare("UPDATE demos SET codigo = ?, estado = 'vinculada' WHERE device = ?").bind(codigo, dev).run();
+  await env.DB.prepare('UPDATE usuarios SET creditos = MAX(creditos - 1, 0), total_gerado = total_gerado + 1, atualizado_em = ? WHERE codigo = ?').bind(agora, codigo).run();
+  if (d.item) {
+    let item = null; try { item = JSON.parse(d.item); } catch (e) {}
+    if (item) {
+      await histTabela(env);
+      await env.DB.prepare('INSERT INTO historico (codigo, dados, atualizado_em) VALUES (?, ?, ?) ON CONFLICT(codigo) DO NOTHING').bind(codigo, JSON.stringify([item]), agora).run();
+    }
+  }
 }
 
 // ---------- Link mágico ----------
@@ -2125,6 +2191,8 @@ export default {
         case 'validate':   return await acaoValidate(env, payload);
         case 'spend':      return await acaoSpend(env, payload);
         case 'generate':   return await acaoGenerate(env, payload);
+        case 'generate-demo': return await acaoGenerateDemo(env, payload);
+        case 'demo-guardar':  return await acaoDemoGuardar(env, payload);
         case 'transcribe': return await acaoTranscribe(env, payload);
         case 'checkout':   return await acaoCheckout(env, payload);
         case 'recover':    return await acaoRecover(env, payload);
