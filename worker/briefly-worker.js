@@ -163,7 +163,7 @@ async function rotaManychat(request, env) {
       .bind(igId, String(p.ig_usuario || '').slice(0, 60), nome, email, origem, 'lead', agora, agora).run();
   }
   if (p.acao !== 'cadastro') return json({ ok: true, status: 'lead', mensagem: '', link });
-  const r = await acaoSignup(env, { email, device: igId ? 'ig:' + igId : '' });
+  const r = await acaoSignup(env, { email, device: igId ? 'ig:' + igId : '', ref: 'instagram-dm' });
   let d = {}; try { d = await r.json(); } catch (e) {}
   const oi = nome ? nome + ', ' : '';
   let status, mensagem;
@@ -526,7 +526,7 @@ async function enviarEmail(env, { para, assunto, html }) {
 // ---------- ações ----------
 
 // Cadastro grátis. Mesmo email sempre recebe o mesmo código.
-async function acaoSignup(env, { email, device }) {
+async function acaoSignup(env, { email, device, ref }) {
   const bruto = String(email || '').toLowerCase().trim();
   if (!emailValido(bruto)) return json({ ok: false, motivo: 'Email inválido.' }, 400);
 
@@ -562,9 +562,9 @@ async function acaoSignup(env, { email, device }) {
     const codigo = novoCodigo('FREE');
     const agora = new Date().toISOString();
     await env.DB.prepare(
-      `INSERT INTO usuarios (email, codigo, plano, creditos, expira_em, devices, status, total_gerado, criado_em, atualizado_em, device_origem)
-       VALUES (?, ?, 'free', 5, ?, '', 'ativo', 0, ?, ?, ?)`
-    ).bind(e, codigo, daquiAUmAno(), agora, agora, dev).run();
+      `INSERT INTO usuarios (email, codigo, plano, creditos, expira_em, devices, status, total_gerado, criado_em, atualizado_em, device_origem, origem)
+       VALUES (?, ?, 'free', 5, ?, '', 'ativo', 0, ?, ?, ?, ?)`
+    ).bind(e, codigo, daquiAUmAno(), agora, agora, dev, String(ref || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 40) || null).run();
     u = await porEmail(env.DB, e);
     primeiroAcesso = true;
   }
