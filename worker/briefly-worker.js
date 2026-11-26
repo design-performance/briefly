@@ -591,7 +591,8 @@ async function acaoSignup(env, { email, device, ref }) {
 // ---------- Proposta sem cadastro (demonstração) ----------
 // A pessoa gera UMA proposta sem email. Para baixar o PDF ou enviar o link,
 // ela se cadastra; a proposta vai junto para a conta e conta como 1 das 5 grátis.
-const DEMO_POR_IP_DIA = 3;
+const DEMO_POR_IP_DIA = 2;
+const DEMO_TOTAL_DIA = 300;
 let demoTabelaOk = false;
 async function demoTabela(env) {
   if (demoTabelaOk) return;
@@ -614,6 +615,8 @@ async function acaoGenerateDemo(env, payload) {
     const n = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE ip = ? AND criado_em > ? AND estado != 'erro'").bind(ip, desde).first();
     if (n && n.n >= DEMO_POR_IP_DIA) return json({ error: 'Muitos testes nesta rede hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
   }
+  const total = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE criado_em > ? AND estado != 'erro'").bind(desde).first();
+  if (total && total.n >= DEMO_TOTAL_DIA) return json({ error: 'O teste sem cadastro bateu o limite de hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
   const agora = Math.floor(Date.now() / 1000);
   await env.DB.prepare("INSERT INTO demos (device, ip, criado_em, estado) VALUES (?, ?, ?, 'gerando') ON CONFLICT(device) DO UPDATE SET ip = excluded.ip, criado_em = excluded.criado_em, estado = 'gerando'").bind(dev, ip, agora).run();
   try {
