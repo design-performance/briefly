@@ -362,7 +362,7 @@ let linkTabelaOk = false;
 async function linkTabela(env) {
   if (linkTabelaOk) return;
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS propostas_link (id TEXT PRIMARY KEY, codigo TEXT, email_prof TEXT, dados TEXT, versao INTEGER DEFAULT 1, status TEXT, criado_em TEXT, atualizado_em TEXT, visto_em TEXT, aprovado_em TEXT, aprovado_nome TEXT, aprovado_email TEXT, ajuste_texto TEXT, ajuste_em TEXT, expira_em TEXT)').run();
-  for (const c of ['recusado_em TEXT', 'recusa_texto TEXT', 'aviso_ok INTEGER', 'aviso_erro TEXT', 'retomada_em TEXT']) { try { await env.DB.prepare('ALTER TABLE propostas_link ADD COLUMN ' + c).run(); } catch (e) {} }
+  for (const c of ['recusado_em TEXT', 'recusa_texto TEXT', 'aviso_ok INTEGER', 'aviso_erro TEXT', 'retomada_em TEXT', 'opcao_escolhida INTEGER', 'termos_aceitos INTEGER']) { try { await env.DB.prepare('ALTER TABLE propostas_link ADD COLUMN ' + c).run(); } catch (e) {} }
   linkTabelaOk = true;
 }
 // Página de prévia para WhatsApp/Instagram: robôs não rodam JS, então o título,
@@ -399,7 +399,7 @@ function linkNovoId() {
 const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function linkPublico(r) {
   let d = {}; try { d = JSON.parse(r.dados || '{}'); } catch (e) {}
-  return { ok: true, id: r.id, versao: r.versao, status: r.status, dados: d, aprovadoEm: r.aprovado_em, aprovadoNome: r.aprovado_nome, ajusteEm: r.ajuste_em, expiraEm: r.expira_em || null, expirada: !!(r.expira_em && r.expira_em < new Date().toISOString()) };
+  return { ok: true, id: r.id, versao: r.versao, status: r.status, dados: d, aprovadoEm: r.aprovado_em, aprovadoNome: r.aprovado_nome, opcaoEscolhida: r.opcao_escolhida == null ? null : r.opcao_escolhida, ajusteEm: r.ajuste_em, expiraEm: r.expira_em || null, expirada: !!(r.expira_em && r.expira_em < new Date().toISOString()) };
 }
 async function linkSalvar(env, { code, id, dados, validadeDias }) {
   await linkTabela(env);
@@ -468,7 +468,7 @@ async function linkRecusar(env, { id, nome, texto }) {
   await linkAvisar(env, r, 'Proposta recusada: ' + (d.projectTitle || 'sua proposta'), (n ? '<b>' + esc(n) + '</b> recusou' : 'O cliente recusou') + ' a proposta <b>' + esc(d.projectTitle || '') + '</b>.' + (t ? '<br><br>Motivo:<div style="background:#f7f6f3;border-radius:12px;padding:14px 16px;margin-top:6px">' + esc(t) + '</div>' : '') + '<br>Ela já aparece como recusada no seu painel.');
   return json({ ok: true });
 }
-async function linkAprovar(env, { id, nome, email }) {
+async function linkAprovar(env, { id, nome, email, opcao }) {
   await linkTabela(env);
   const r = await env.DB.prepare('SELECT * FROM propostas_link WHERE id = ?').bind(String(id || '')).first();
   if (!r) return json({ ok: false, motivo: 'Proposta não encontrada.' });
@@ -477,9 +477,19 @@ async function linkAprovar(env, { id, nome, email }) {
   if (n.length < 2) return json({ ok: false, motivo: 'Digite seu nome para aprovar.' });
   if (r.status === 'aprovada') return json({ ok: true, ja: true });
   const agora = new Date().toISOString();
-  await env.DB.prepare("UPDATE propostas_link SET status = 'aprovada', aprovado_em = ?, aprovado_nome = ?, aprovado_email = ? WHERE id = ?").bind(agora, n, String(email || '').trim().slice(0, 120), r.id).run();
   let d = {}; try { d = JSON.parse(r.dados || '{}'); } catch (e) {}
-  await linkAvisar(env, r, 'Proposta aprovada: ' + (d.projectTitle || 'sua proposta'), '<b>' + esc(n) + '</b> aprovou a proposta <b>' + esc(d.projectTitle || '') + '</b>' + (d.statFinal ? ' no valor de <b>' + esc(d.statFinal) + '</b>' : '') + '.' + (email ? '<br>Email do cliente: ' + esc(email) : '') + '<br><br>No Briefly, ela já aparece como aprovada no seu painel.');
+  // Proposta com opções: o cliente escolhe uma e ela vira a aprovada.
+  const ops = Array.isArray(d.opcoes) ? d.opcoes : [];
+  let oi = null;
+  if (ops.length > 1) {
+    oi = Number(opcao);
+    if (!(oi >= 0 && oi < ops.length)) return json({ ok: false, motivo: 'Escolha uma das opções para aprovar.' });
+    const o = ops[oi] || {};
+    d = { ...d, projectTitle: o.projectTitle || d.projectTitle, statFinal: o.statFinal || d.statFinal };
+  }
+  const termos = !!(d.fechamento && d.fechamento.termos);
+  await env.DB.prepare("UPDATE propostas_link SET status = 'aprovada', aprovado_em = ?, aprovado_nome = ?, aprovado_email = ?, opcao_escolhida = ?, termos_aceitos = ? WHERE id = ?").bind(agora, n, String(email || '').trim().slice(0, 120), oi, termos ? 1 : 0, r.id).run();
+  await linkAvisar(env, r, 'Proposta aprovada: ' + (d.projectTitle || 'sua proposta'), '<b>' + esc(n) + '</b> aprovou ' + (oi !== null ? 'a opção <b>' + esc((ops[oi] && ops[oi].rotulo) || String(oi + 1)) + '</b> da' : 'a') + ' proposta <b>' + esc(d.projectTitle || '') + '</b>' + (d.statFinal ? ' no valor de <b>' + esc(d.statFinal) + '</b>' : '') + '.' + (termos ? ' O cliente também aceitou os termos que você definiu.' : '') + (d.fechamento && d.fechamento.pixChave ? ' Ele viu a sua chave Pix para pagar a entrada.' : '') + (email ? '<br>Email do cliente: ' + esc(email) : '') + '<br><br>No Briefly, ela já aparece como aprovada no seu painel.');
   return json({ ok: true });
 }
 async function linkAjuste(env, { id, nome, texto }) {
@@ -1120,6 +1130,7 @@ Como usar:
 
 // "Versão menor": o cliente achou caro. Refaz a proposta enxuta sem baixar o preço do trabalho.
 function blocoVersaoMenor(payload) {
+  if (payload.variante === 'maior' && payload.base) return blocoVersaoMaior(payload);
   if (payload.variante !== 'menor' || !payload.base) return '';
   const base = String(payload.base).replace(/[<>`]/g, '').slice(0, 6000);
   return `
@@ -1133,6 +1144,24 @@ Abaixo está a PROPOSTA BASE já enviada. Gere uma versão menor dela, no mesmo 
 - No BLOCO 2, comece o resumo com uma frase dizendo o que foi simplificado em relação à proposta completa.
 - No BLOCO 6, liste primeiro o que saiu da proposta completa (pode ser contratado depois).
 - Ajuste etapas e prazo ao escopo menor.
+PROPOSTA BASE:
+"""
+${base}
+"""`;
+}
+
+function blocoVersaoMaior(payload) {
+  const base = String(payload.base).replace(/[<>`]/g, '').slice(0, 6000);
+  return `
+
+VERSÃO COMPLETA (OPÇÃO MAIS COMPLETA PARA O CLIENTE ESCOLHER):
+Abaixo está a PROPOSTA BASE. Gere uma versão mais completa dela, no mesmo formato de 7 blocos:
+- Mantenha os MESMOS preços unitários e o mesmo valor por hora/diária.
+- Acrescente itens que fazem sentido para este cliente e aumentam o resultado (ex: mais peças, mais páginas, mais horas, extras úteis, suporte após a entrega), até o FINAL ficar entre 35% e 60% maior que o da base.
+- Nada de itens genéricos ou forçados: cada extra precisa ter ligação com o pedido.
+- No BLOCO 1, use o mesmo título com " — versão completa" no fim.
+- No BLOCO 2, comece o resumo com uma frase dizendo o que esta versão acrescenta em relação à base.
+- Ajuste etapas e prazo ao escopo maior.
 PROPOSTA BASE:
 """
 ${base}
