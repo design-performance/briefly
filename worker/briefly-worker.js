@@ -1234,6 +1234,40 @@ async function acaoLerPrecos(env, { code, arquivo, texto }) {
   return json({ text: out.split('\n').map(l => l.replace(/^[-*•\d.)\s]+/, '').trim()).filter(Boolean).slice(0, 40).join('\n') });
 }
 
+// "Só entender o pedido": resumo e perguntas para a reunião, sem montar proposta. Grátis com limite diário.
+const ENTENDER_DIA = 15;
+async function acaoEntender(env, { code, clientMessage, area }) {
+  const codigo = String(code || '').toUpperCase().trim();
+  const u = codigo ? await porCodigo(env.DB, codigo) : null;
+  if (!u) return json({ error: 'Entre na sua conta para usar.' }, 401);
+  const msg = String(clientMessage || '').trim();
+  if (msg.length < 20) return json({ error: 'Cole a conversa ou o pedido do cliente primeiro.' }, 400);
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS entender_uso (codigo TEXT, criado_em INTEGER)').run();
+  const desde = Math.floor(Date.now() / 1000) - 86400;
+  const n = await env.DB.prepare('SELECT COUNT(*) n FROM entender_uso WHERE codigo = ? AND criado_em > ?').bind(u.codigo, desde).first();
+  if (n && n.n >= ENTENDER_DIA) return json({ error: 'Você usou o limite de hoje. Amanhã libera de novo.' }, 429);
+  const g = await gemini(env, {
+    systemInstruction: { parts: [{ text: `Você ajuda profissionais brasileiros que vendem serviços (${String(area || 'serviços criativos').slice(0, 40)}) a entender um pedido de cliente ANTES da reunião. Não monte proposta nem dê preço. Responda em português, direto, neste formato exato:
+
+O QUE O CLIENTE QUER
+(2 a 3 frases simples)
+
+O QUE JÁ SABEMOS
+- (tópicos curtos: tipo de trabalho, quantidades, prazo, orçamento, referências, o que o cliente já tem)
+
+O QUE PERGUNTAR NA REUNIÃO
+1. (5 a 8 perguntas objetivas, na ordem em que fazem sentido numa conversa, cobrindo o que falta para orçar)
+
+PONTOS DE ATENÇÃO
+- (conflitos ou riscos: prazo apertado, orçamento baixo para o pedido, escopo vago, muitas pessoas decidindo. Se não houver, escreva "Nenhum por enquanto.")` }] },
+    contents: [{ parts: [{ text: 'PEDIDO DO CLIENTE:\n' + msg.slice(0, 12000) }] }],
+    generationConfig: { maxOutputTokens: 1500, temperature: 0.3 },
+  });
+  if (g.erro) return json({ error: g.erro, sobrecarga: !!g.sobrecarga }, g.sobrecarga ? 503 : 400);
+  await env.DB.prepare('INSERT INTO entender_uso (codigo, criado_em) VALUES (?, ?)').bind(u.codigo, Math.floor(Date.now() / 1000)).run();
+  return json({ text: String(g.texto || '').replace(/\*\*/g, '').trim() });
+}
+
 // Registra uma exportação. É a métrica que diz se a proposta virou algo
 // que o profissional realmente mandou ao cliente.
 async function acaoExportou(env, { code, formato }) {
@@ -2265,6 +2299,7 @@ export default {
         case 'demo-guardar':  return await acaoDemoGuardar(env, payload);
         case 'transcribe': return await acaoTranscribe(env, payload);
         case 'ler-precos': return await acaoLerPrecos(env, payload);
+        case 'entender':   return await acaoEntender(env, payload);
         case 'checkout':   return await acaoCheckout(env, payload);
         case 'recover':    return await acaoRecover(env, payload);
         case 'exportou':   return await acaoExportou(env, payload);
