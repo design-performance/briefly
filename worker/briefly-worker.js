@@ -1098,6 +1098,26 @@ async function acaoGenerate(env, payload) {
   }
 }
 
+// "Meus preços": a tabela do próprio profissional manda no valor da proposta.
+function blocoMeusPrecos(txt) {
+  const t = String(txt || '').replace(/[<>`]/g, '').replace(/\r/g, '').trim().slice(0, 1500);
+  if (!t) return '';
+  return `
+
+TABELA DE PREÇOS DO PROFISSIONAL (PRIORIDADE MÁXIMA NO BLOCO 5):
+O profissional cadastrou os próprios preços. Eles substituem qualquer referência de mercado ou de nível:
+"""
+${t}
+"""
+Como usar:
+- Quando um serviço do escopo estiver na tabela, use EXATAMENTE o valor dela (multiplique pela quantidade quando fizer sentido, ex: 3 artes x R$ 80).
+- Se a tabela trouxer valor por hora ou por diária, estime as horas ou diárias de cada serviço e multiplique por esse valor.
+- Serviço que não está na tabela: estime um valor coerente com os preços dela (mesmo patamar), nunca com a média do mercado.
+- Se houver "a partir de" ou faixa, use o valor dentro da faixa que combina com o tamanho do pedido.
+- Não mencione a tabela no texto da proposta; o cliente vê apenas os valores.
+- O orçamento citado pelo cliente não muda os preços da tabela: se não couber, mantenha os preços e ajuste o escopo sugerido nas perguntas.`;
+}
+
 async function gerarProposta(env, payload, msg) {
   const area = String(payload.area || '').slice(0, 40);
   const orcamentoDe = String(payload.orcamentoDe || '').slice(0, 120).trim();
@@ -1107,7 +1127,7 @@ async function gerarProposta(env, payload, msg) {
     String(payload.designerRole || 'prestador de serviços').slice(0, 80),
     String(payload.designerLevel || 'pleno'),
     area
-  );
+  ) + blocoMeusPrecos(payload.meusPrecos);
 
   // Versões antigas do app mandam só a mensagem. Nesse caso, monta o cabeçalho aqui.
   const texto = msg.startsWith('ORÇAMENTO DE:')
