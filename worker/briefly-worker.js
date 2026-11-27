@@ -1630,7 +1630,10 @@ async function acaoGerarOpcoes(env, payload) {
   const usarTodos = async () => { for (const d of debIds) await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(d).run(); };
   const texto = msg.length >= 20 ? msg : 'Opções da proposta abaixo. O pedido original não está disponível; use a proposta base como referência.';
   try {
-    const res = await Promise.all(vars.map(async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; }));
+    const uma = async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; };
+    const res = await Promise.all(vars.map(uma));
+    // Se alguma versão falhou (IA ocupada), tenta de novo antes de responder: as opções saem todas juntas.
+    for (let i = 0; i < vars.length; i++) if (!res[i]) { try { res[i] = await uma(vars[i]); } catch (e) {} }
     const out = {}; vars.forEach((v, i) => { out[v] = res[i]; });
     const a = out.recomendada || '', b = out.essencial || '';
     if (!a && !b) { await devolverTodos(); return json({ ok: false, error: 'A IA não respondeu agora. Nenhum crédito foi cobrado. Tente de novo.' }, 503); }
