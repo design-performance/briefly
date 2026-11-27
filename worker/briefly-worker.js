@@ -446,7 +446,7 @@ async function linkVer(env, { id, espiar }) {
   }
   return json(linkPublico(r));
 }
-async function linkAvisar(env, r, assunto, corpo) {
+async function linkAvisar(env, r, assunto, corpo, anexo) {
   let para = r.email_prof;
   if (!para) { try { const u = await porCodigo(env.DB, r.codigo); para = u && u.email; } catch (e) {} }
   if (!para) { await env.DB.prepare('UPDATE propostas_link SET aviso_ok = 0, aviso_erro = ? WHERE id = ?').bind('sem email cadastrado', r.id).run(); return; }
@@ -454,7 +454,7 @@ async function linkAvisar(env, r, assunto, corpo) {
     + '<div style="background:' + AZUL + ';color:#ffffff;padding:22px 24px;font-size:20px;font-weight:bold">' + esc(assunto) + '</div>'
     + '<div style="padding:24px;color:#333;font-size:15px;line-height:1.6">' + corpo
     + '<div style="margin-top:22px"><a href="' + APP_URL + (APP_URL.indexOf('?') > -1 ? '&' : '?') + 'abrir=' + encodeURIComponent(r.id) + '" style="background:#0e0d0c;color:#ffffff;text-decoration:none;padding:13px 24px;border-radius:999px;font-weight:bold;display:inline-block">Abrir esta proposta</a></div></div></div>';
-  try { await enviarEmail(env, { para, assunto, html }); await env.DB.prepare('UPDATE propostas_link SET aviso_ok = 1, aviso_erro = NULL WHERE id = ?').bind(r.id).run(); }
+  try { await enviarEmail(env, { para, assunto, html, anexo }); await env.DB.prepare('UPDATE propostas_link SET aviso_ok = 1, aviso_erro = NULL WHERE id = ?').bind(r.id).run(); }
   catch (e) { await env.DB.prepare('UPDATE propostas_link SET aviso_ok = 0, aviso_erro = ? WHERE id = ?').bind(String(e.message || e).slice(0, 200), r.id).run(); }
 }
 async function linkRecusar(env, { id, nome, texto }) {
@@ -539,16 +539,42 @@ async function linkAprovar(env, { id, nome, email, opcao }) {
   return json({ ok: true, pixLiberado: pixAgora });
 }
 // Cliente avisa que fez o Pix.
-async function linkPago(env, { id }) {
+let compTabelaOk = false;
+async function compTabela(env) {
+  if (compTabelaOk) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS comprovantes (link_id TEXT PRIMARY KEY, mime TEXT, nome TEXT, dados TEXT, criado_em TEXT)').run();
+  compTabelaOk = true;
+}
+// Cliente avisa que fez o Pix: só vale com o comprovante anexado.
+async function linkPago(env, { id, comprovante }) {
   await linkTabela(env);
   const r = await env.DB.prepare('SELECT * FROM propostas_link WHERE id = ?').bind(String(id || '')).first();
   if (!r || r.status !== 'aprovada') return json({ ok: false, motivo: 'Aprove a proposta antes de informar o pagamento.' });
   if (r.pago_informado_em) return json({ ok: true, ja: true });
+  const c = comprovante || {};
+  const mime = /^(image\/(jpeg|png|webp)|application\/pdf)$/.test(c.mime || '') ? c.mime : '';
+  const dados = String(c.data || '');
+  if (!mime || dados.length < 200 || !/^[A-Za-z0-9+/=]+$/.test(dados.slice(0, 400))) return json({ ok: false, motivo: 'Anexe o comprovante do Pix para avisar que pagou.' });
+  if (dados.length > 1900000) return json({ ok: false, motivo: 'Arquivo grande demais. Envie um print do comprovante.' });
+  const nome = (String(c.nome || '').replace(/[^\w.\- ]/g, '').slice(0, 60) || 'comprovante') .replace(/(\.(jpe?g|png|webp|pdf))?$/i, mime === 'application/pdf' ? '.pdf' : '.jpg');
   const agora = new Date().toISOString();
+  await compTabela(env);
+  await env.DB.prepare('INSERT OR REPLACE INTO comprovantes (link_id, mime, nome, dados, criado_em) VALUES (?, ?, ?, ?, ?)').bind(r.id, mime, nome, dados, agora).run();
   await env.DB.prepare('UPDATE propostas_link SET pago_informado_em = ? WHERE id = ?').bind(agora, r.id).run();
   const d = await linkDados(r, r.opcao_escolhida);
-  await linkAvisar(env, r, 'Pix informado: ' + (d.projectTitle || 'proposta'), '<b>' + esc(r.aprovado_nome || 'O cliente') + '</b> avisou que fez o Pix da proposta <b>' + esc(d.projectTitle || '') + '</b>.<br><br><b>Confira no app do seu banco antes de começar o serviço.</b> O Briefly não tem acesso à sua conta, então quem confirma é você. Quando o valor cair, toque em <b>Recebi ✓</b> em Propostas, no Briefly: o cliente recebe a confirmação por email.');
+  await linkAvisar(env, r, 'Comprovante de Pix: ' + (d.projectTitle || 'proposta'), '<b>' + esc(r.aprovado_nome || 'O cliente') + '</b> enviou o comprovante do Pix da proposta <b>' + esc(d.projectTitle || '') + '</b>. Ele está anexado a este email e também em Propostas, no Briefly.<br><br><b>Confira no app do seu banco antes de começar o serviço.</b> Comprovante pode ser editado, então o que vale é o dinheiro na conta. Quando o valor cair, toque em <b>Recebi ✓</b> em Propostas: o cliente recebe a confirmação por email.', { content: dados, name: nome });
+  // Cópia para o cliente, com o mesmo comprovante: os dois ficam com o registro.
+  if (r.aprovado_email) { try { await enviarEmail(env, { para: r.aprovado_email, assunto: 'Comprovante enviado · ' + (d.projectTitle || 'proposta'), html: linkEmailCaixa('Comprovante enviado', 'Olá, ' + esc(String(r.aprovado_nome || '').split(' ')[0]) + '. Seu comprovante do Pix da proposta <b>' + esc(d.projectTitle || '') + '</b> foi enviado para <b>' + esc(d.designerName || 'o profissional') + '</b> em ' + esc(new Date(agora).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })) + '. Ele está anexado aqui como registro.<br><br>Assim que o valor cair na conta, ' + esc(d.designerName || 'o profissional') + ' confirma e você recebe outro email.', ['Ver a proposta', LINK_PUBLICO + '/p/' + r.id]), anexo: { content: dados, name: nome } }); } catch (e) {} }
   return json({ ok: true });
+}
+// Profissional abre o comprovante no app.
+async function linkComprovante(env, { code, id }) {
+  const r = await linkDono(env, code, id);
+  if (!r) return json({ ok: false, motivo: 'Proposta não encontrada.' });
+  await compTabela(env);
+  const c = await env.DB.prepare('SELECT mime, nome, dados FROM comprovantes WHERE link_id = ?').bind(r.id).first();
+  if (!c) return json({ ok: false, motivo: 'O cliente ainda não enviou o comprovante.' });
+  return json({ ok: true, mime: c.mime, nome: c.nome, data: c.dados });
 }
 async function linkDono(env, code, id) {
   const codigo = String(code || '').toUpperCase().trim();
@@ -600,7 +626,7 @@ async function linkStatus(env, { code }) {
   return json({ ok: true, itens: rs.results || [] });
 }
 
-async function enviarEmail(env, { para, assunto, html }) {
+async function enviarEmail(env, { para, assunto, html, anexo }) {
   const r = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'api-key': env.BREVO_API_KEY },
@@ -612,6 +638,7 @@ async function enviarEmail(env, { para, assunto, html }) {
       htmlContent: semAcentoQuebrado(html),
       textContent: String(html).replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|h[1-6]|li)>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\n{3,}/g, '\n\n').trim(),
       headers: { 'X-Entity-Ref-ID': String(Date.now()) },
+      ...(anexo && anexo.content ? { attachment: [{ content: anexo.content, name: anexo.name }] } : {}),
     }),
   });
   if (!r.ok) {
@@ -2774,7 +2801,7 @@ async function estourou(env, chave, max, segundos) {
 const devagar = () => json({ ok: false, valid: false, motivo: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.', error: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.' }, 429);
 
 const ACOES_EMAIL = new Set(['signup', 'recover', 'login-link', 'ge-entrar']);
-const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate', 'link-pago-confirmar', 'link-liberar-pix', 'gerar-opcoes']);
+const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate', 'link-pago-confirmar', 'link-liberar-pix', 'gerar-opcoes', 'link-comprovante']);
 const ACOES_ADMIN = new Set(['admin', 'sync', 'admin-lista', 'admin-salvar', 'admin-modelos', 'admin-modelo-salvar', 'admin-modelo-apagar', 'admin-enviar', 'admin-reenviar']);
 const ACOES_CLIENTE = new Set(['link-aprovar', 'link-ajuste', 'link-recusar', 'link-pago']);
 
@@ -2923,6 +2950,7 @@ export default {
         case 'link-pago':      return await linkPago(env, payload);
         case 'link-pago-confirmar': return await linkConfirmarPago(env, payload);
         case 'link-liberar-pix':    return await linkLiberarPix(env, payload);
+        case 'link-comprovante':    return await linkComprovante(env, payload);
         case 'gerar-opcoes':   return await acaoGerarOpcoes(env, payload);
         case 'hist-carregar':  return await histCarregar(env, payload);
         case 'hist-salvar':    return await histSalvar(env, payload);
