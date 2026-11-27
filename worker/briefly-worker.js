@@ -547,7 +547,7 @@ async function linkPago(env, { id }) {
   const agora = new Date().toISOString();
   await env.DB.prepare('UPDATE propostas_link SET pago_informado_em = ? WHERE id = ?').bind(agora, r.id).run();
   const d = await linkDados(r, r.opcao_escolhida);
-  await linkAvisar(env, r, 'Pix informado: ' + (d.projectTitle || 'proposta'), '<b>' + esc(r.aprovado_nome || 'O cliente') + '</b> avisou que fez o Pix da proposta <b>' + esc(d.projectTitle || '') + '</b>.<br><br>Confira no app do seu banco. Quando o dinheiro estiver lá, toque em <b>Confirmar recebimento</b> no Briefly: o cliente recebe a confirmação por email.');
+  await linkAvisar(env, r, 'Pix informado: ' + (d.projectTitle || 'proposta'), '<b>' + esc(r.aprovado_nome || 'O cliente') + '</b> avisou que fez o Pix da proposta <b>' + esc(d.projectTitle || '') + '</b>.<br><br><b>Confira no app do seu banco antes de começar o serviço.</b> O Briefly não tem acesso à sua conta, então quem confirma é você. Quando o valor cair, toque em <b>Recebi ✓</b> em Propostas, no Briefly: o cliente recebe a confirmação por email.');
   return json({ ok: true });
 }
 async function linkDono(env, code, id) {
@@ -1612,25 +1612,31 @@ async function acaoGerarOpcoes(env, payload) {
   if (!u) return json({ ok: false, error: 'Entre no Briefly de novo.' }, 401);
   if (u.status !== 'ativo') return json({ ok: false, error: 'Este código foi bloqueado.' }, 403);
   if (expirou(u.expira_em)) return json({ ok: false, error: 'Seus créditos expiraram.' }, 403);
-  // Um crédito pelas duas opções novas: usa o débito que o app acabou de abrir ou debita agora.
+  // 3 opções = 1 crédito. Só 2 opções (esta + Essencial) = 2 créditos, como o dono definiu.
+  const dois = Number(payload.modo) === 2;
+  const precisa = dois ? 2 : 1;
   await debTabela(env);
-  let debId = '';
-  const aberto = await env.DB.prepare("SELECT id FROM debitos WHERE codigo = ? AND estado = 'aberto' AND criado_em > ? ORDER BY criado_em DESC LIMIT 1").bind(codigo, Math.floor(Date.now() / 1000) - 900).first();
-  if (aberto) { const m = await env.DB.prepare("UPDATE debitos SET estado = 'gerando' WHERE id = ? AND estado = 'aberto'").bind(aberto.id).run(); if (m.meta && m.meta.changes === 1) debId = aberto.id; }
-  if (!debId) {
+  const debIds = [];
+  const abertos = await env.DB.prepare("SELECT id FROM debitos WHERE codigo = ? AND estado = 'aberto' AND criado_em > ? ORDER BY criado_em DESC LIMIT ?").bind(codigo, Math.floor(Date.now() / 1000) - 900, precisa).all();
+  for (const a of (abertos.results || [])) { const m = await env.DB.prepare("UPDATE debitos SET estado = 'gerando' WHERE id = ? AND estado = 'aberto'").bind(a.id).run(); if (m.meta && m.meta.changes === 1) debIds.push(a.id); }
+  while (debIds.length < precisa) {
     const sp = await (await acaoSpend(env, { code: codigo })).json();
-    if (!sp.ok || !sp.ticket) return json({ ok: false, error: 'Seus créditos acabaram.', semCredito: true }, 402);
+    if (!sp.ok || !sp.ticket) { for (const d of debIds) await devolverDebito(env, d, 'gerando'); return json({ ok: false, error: 'Créditos insuficientes para montar as opções.', semCredito: true }, 402); }
     await env.DB.prepare("UPDATE debitos SET estado = 'gerando' WHERE id = ?").bind(sp.ticket).run();
-    debId = sp.ticket;
+    debIds.push(sp.ticket);
   }
+  const devolverTodos = async () => { for (const d of debIds) await devolverDebito(env, d, 'gerando'); };
+  const usarTodos = async () => { for (const d of debIds) await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(d).run(); };
   const texto = msg.length >= 20 ? msg : 'Opções da proposta abaixo. O pedido original não está disponível; use a proposta base como referência.';
   try {
-    const [a, b] = await Promise.all(['recomendada', 'essencial'].map(async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; }));
-    if (!a && !b) { await devolverDebito(env, debId, 'gerando'); return json({ ok: false, error: 'A IA não respondeu agora. Nenhum crédito foi cobrado. Tente de novo.' }, 503); }
-    await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(debId).run();
+    const vars = dois ? ['essencial'] : ['recomendada', 'essencial'];
+    const res = await Promise.all(vars.map(async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; }));
+    const a = dois ? '' : res[0], b = dois ? res[0] : res[1];
+    if (!a && !b) { await devolverTodos(); return json({ ok: false, error: 'A IA não respondeu agora. Nenhum crédito foi cobrado. Tente de novo.' }, 503); }
+    await usarTodos();
     const uu = await porCodigo(env.DB, codigo);
     return json({ ok: true, recomendada: a, essencial: b, credits: uu ? uu.creditos : null });
-  } catch (e) { await devolverDebito(env, debId, 'gerando'); throw e; }
+  } catch (e) { await devolverTodos(); throw e; }
 }
 
 function blocoVersaoMaior(payload) {
