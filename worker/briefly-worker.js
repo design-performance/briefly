@@ -1118,6 +1118,27 @@ Como usar:
 - O orçamento citado pelo cliente não muda os preços da tabela: se não couber, mantenha os preços e ajuste o escopo sugerido nas perguntas.`;
 }
 
+// "Versão menor": o cliente achou caro. Refaz a proposta enxuta sem baixar o preço do trabalho.
+function blocoVersaoMenor(payload) {
+  if (payload.variante !== 'menor' || !payload.base) return '';
+  const base = String(payload.base).replace(/[<>`]/g, '').slice(0, 6000);
+  return `
+
+VERSÃO ENXUTA (O CLIENTE ACHOU CARO):
+Abaixo está a PROPOSTA BASE já enviada. Gere uma versão menor dela, no mesmo formato de 7 blocos:
+- Mantenha os MESMOS preços unitários e o mesmo valor por hora/diária. Nunca dê desconto no preço do trabalho.
+- Reduza o escopo: retire ou diminua itens (menos páginas, menos peças, menos horas, menos revisões) até o FINAL ficar entre 30% e 45% menor que o da base.
+- Mantenha o que é essencial para o pedido funcionar.
+- No BLOCO 1, use o mesmo título com " — versão enxuta" no fim.
+- No BLOCO 2, comece o resumo com uma frase dizendo o que foi simplificado em relação à proposta completa.
+- No BLOCO 6, liste primeiro o que saiu da proposta completa (pode ser contratado depois).
+- Ajuste etapas e prazo ao escopo menor.
+PROPOSTA BASE:
+"""
+${base}
+"""`;
+}
+
 async function gerarProposta(env, payload, msg) {
   const area = String(payload.area || '').slice(0, 40);
   const orcamentoDe = String(payload.orcamentoDe || '').slice(0, 120).trim();
@@ -1127,7 +1148,7 @@ async function gerarProposta(env, payload, msg) {
     String(payload.designerRole || 'prestador de serviços').slice(0, 80),
     String(payload.designerLevel || 'pleno'),
     area
-  ) + blocoMeusPrecos(payload.meusPrecos);
+  ) + blocoMeusPrecos(payload.meusPrecos) + blocoVersaoMenor(payload);
 
   // Versões antigas do app mandam só a mensagem. Nesse caso, monta o cabeçalho aqui.
   const texto = msg.startsWith('ORÇAMENTO DE:')
