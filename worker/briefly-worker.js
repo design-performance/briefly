@@ -1110,21 +1110,356 @@ async function acaoGenerate(env, payload) {
 }
 
 // "Meus preços": a tabela do próprio profissional manda no valor da proposta.
-function blocoMeusPrecos(txt) {
-  const t = String(txt || '').replace(/[<>`]/g, '').replace(/\r/g, '').trim().slice(0, 1500);
-  if (!t) return '';
+// ==== Motor de regras da tabela de preços (sem IA) ====
+// precosParse(texto)  -> { itens: [...], ignoradas: [...] }
+// precosCasar(itens, briefing) -> [{ item, qtd, unit, total, preco }]
+// precosCorrigir(saidaIA, itens, briefing) -> texto do BLOCO 5 com valores da tabela e contas refeitas
+const PRECOS = (() => {
+  const semAcento = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const NUMS = { um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4, cinco: 5, seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, onze: 11, doze: 12, quinze: 15, vinte: 20, trinta: 30, quarenta: 40, cinquenta: 50, cem: 100 };
+  const STOP = new Set('de da do das dos e em para por com sem a o as os um uma ate cada un und unid unidade valor preco r$ rs servico item ao na no nas nos pacote ou the minha meu meus minhas nosso nossa'.split(' '));
+  const SIN = [
+    ['post', 'arte', 'feed', 'publicacao', 'peca', 'criativo', 'card', 'postagem'],
+    ['story', 'storie', 'stories'],
+    ['reel', 'reels', 'videocurto'],
+    ['logo', 'logotipo', 'logomarca', 'marca'],
+    ['site', 'website', 'landing', 'landingpage', 'lp'],
+    ['pagina', 'pag', 'tela'],
+    ['carrossel', 'carousel'],
+    ['video', 'filme', 'clip'],
+    ['foto', 'fotografia', 'imagem'],
+    ['hora', 'h', 'hr'],
+    ['diaria', 'dia'],
+    ['banner', 'faixa'],
+    ['cartao', 'cartaodevisita'],
+    ['identidade', 'branding'],
+    ['ensaio', 'sessao'],
+  ];
+  const CANON = {}; SIN.forEach((g) => g.forEach((w) => { CANON[w] = g[0]; }));
+  const raiz = (w) => {
+    w = semAcento(w).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!w) return '';
+    if (CANON[w]) return CANON[w];
+    let r = w;
+    if (r.length > 4 && /oes$/.test(r)) r = r.slice(0, -3) + 'ao';
+    else if (r.length > 4 && /aes$/.test(r)) r = r.slice(0, -3) + 'ao';
+    else if (r.length > 4 && /eis$/.test(r)) r = r.slice(0, -3) + 'el';
+    else if (r.length > 4 && /ais$/.test(r)) r = r.slice(0, -3) + 'al';
+    else if (r.length > 4 && /res$|zes$|les$/.test(r)) r = r.slice(0, -2);
+    else if (r.length > 3 && /s$/.test(r)) r = r.slice(0, -1);
+    return CANON[r] || r;
+  };
+  const tokens = (s) => [...new Set(semAcento(s).toLowerCase().split(/[^a-z0-9$]+/).map(raiz).filter((w) => w && !STOP.has(w) && !/^\d+$/.test(w)))];
+  const chaveDe = (nome) => { const k = tokens(String(nome).replace(/\([^)]*\)/g, ' ')); return k.length ? k : tokens(nome); };
+
+  // "1.500,00" "1500" "1,5 mil" "R$ 80" -> número
+  const num = (s) => {
+    s = String(s).trim().toLowerCase();
+    let mult = 1; if (/\bmil\b|k$/.test(s)) { mult = 1000; s = s.replace(/\s*(mil|k)\s*$/, ""); }
+    s = s.replace(/[^\d.,]/g, '');
+    if (!s) return NaN;
+    if (/,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+    else if (/\.\d{1,2}$/.test(s) && !/\.\d{3}/.test(s)) s = s.replace(/,/g, '');
+    else s = s.replace(/[.,]/g, '');
+    return parseFloat(s) * mult;
+  };
+  const RE_RS = /R\$\s*\d[\d.,]*(?:\s*(?:mil|k)\b)?/gi;
+  const RE_NUMV = /(?<![\w\/])\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?(?![\w\/])|(?<![\w\/.,])\d+(?:,\d{1,2})?(?![\w\/%.,])/g;
+
+  const unidadeDe = (s) => {
+    const t = ' ' + semAcento(s).toLowerCase() + ' ';
+    if (/\/\s*h\b|\bhora\b|\bhoras\b|por hora|\/hr\b/.test(t)) return 'hora';
+    if (/diaria|\/\s*dia\b|por dia\b/.test(t)) return 'dia';
+    if (/\bmes\b|mensal|\/\s*mes|mensalidade/.test(t)) return 'mes';
+    if (/por pagina|\/\s*pagina|cada pagina|por tela/.test(t)) return 'pagina';
+    if (/\bminuto|\/\s*min\b/.test(t)) return 'min';
+    if (/\bcada\b|unidade|\bun\b|\bund\b|\/\s*un|por (peca|arte|post|foto|item|video|unidade)/.test(t)) return 'un';
+    return 'fixo';
+  };
+
+  const dividir = (linha) => {
+    if (/\t/.test(linha)) return linha.split('\t');
+    if (/\s\|\s|\|/.test(linha)) return linha.split('|');
+    if (/;/.test(linha) && linha.split(';').length > 1) return linha.split(';');
+    return [linha];
+  };
+
+  // Faixa de quantidade no começo/fim: "1 a 5", "até 10", "acima de 10", "6+", "10 ou mais", "de 6 a 10 unidades"
+  const faixaQtd = (s) => {
+    const t = semAcento(s).toLowerCase();
+    let m;
+    if ((m = t.match(/(?:^|\b)(?:de\s+)?(\d+)\s*(?:a|ate|-|–)\s*(\d+)\s*(?:un\w*|pecas?|posts?|artes?|itens?|paginas?|fotos?|videos?)?\b/))) return { min: +m[1], max: +m[2], txt: m[0] };
+    if ((m = t.match(/\bate\s+(\d+)\b/))) return { min: 1, max: +m[1], txt: m[0] };
+    if ((m = t.match(/\b(?:acima de|mais de)\s+(\d+)\b/))) return { min: +m[1] + 1, max: Infinity, txt: m[0] };
+    if ((m = t.match(/\b(\d+)\s*(?:\+|ou mais)/))) return { min: +m[1], max: Infinity, txt: m[0] };
+    return null;
+  };
+
+  function precosParse(texto) {
+    const linhas = String(texto || '').replace(/\r/g, '').split('\n');
+    const itens = [], ignoradas = [];
+    let secao = '', cab = null, cabOrig = null, ultimo = null, pend = '';
+    for (let bruta of linhas) {
+      if (/\b(cnpj|cpf|telefone|whatsapp|celular|validade|vigencia|vigência|pix|e-?mail|instagram|@)\b/i.test(bruta) && !/R\$/.test(bruta)) { continue; }
+      bruta = bruta.replace(/\.{3,}|…+|_{3,}/g, ' \t ').replace(/\s+\t\s+(?=\s*(?:R\$\s*)?\d)/g, ' : ');
+      let l = bruta.replace(/^[\s•·\-*–—>]+/, '').replace(/\s+/g, ' ').trim();
+      if (!l) continue;
+      const cel = dividir(bruta).map((c) => c.replace(/^[\s•·\-*–—>]+/, '').replace(/\s+/g, ' ').trim());
+      const multi = cel.filter(Boolean).length > 1;
+      const temRS = (l.match(RE_RS) || []).length;
+      // valores da linha
+      let valores = [];
+      if (multi) {
+        cel.forEach((c, i) => {
+          if (!c) return;
+          const rs = c.match(RE_RS);
+          if (rs) rs.forEach((v) => valores.push({ v: num(v), col: i, txt: c }));
+          else if (/^\s*(?:R\$)?\s*\d[\d.,]*\s*(?:mil|k)?\s*$/i.test(c) && (cab || temRS === 0)) valores.push({ v: num(c), col: i, txt: c, nu: true });
+        });
+      } else {
+        const rs = l.match(RE_RS);
+        if (rs) rs.forEach((v) => valores.push({ v: num(v), txt: v }));
+        else {
+          // sem "R$": aceita número após ":" "-" "=" ou no fim da linha
+          const m = l.match(/[:=\-–]\s*(\d[\d.,]*(?:\s*(?:mil|k))?)(?:\s*(?:reais|cada|\/.*|por .*|un.*))?\s*$/i) || l.match(/\s(\d{2,}[\d.,]*)\s*(?:reais)?\s*$/i);
+          if (m) valores.push({ v: num(m[1]), txt: m[1] });
+        }
+      }
+      valores = valores.filter((x) => x.v > 0 && x.v < 10000000 && !(!/R\$/i.test(x.txt) && x.v >= 2020 && x.v <= 2040 && /^\d{4}$/.test(String(x.txt).trim())));
+
+      if (!valores.length) {
+        if (multi && cel.filter(Boolean).length >= 2) { cab = cel.map((c) => semAcento(c).toLowerCase()); cabOrig = cel; continue; }
+        if (l.length <= 60 && !/[.!?]$/.test(l)) { if (pend) secao = pend; pend = l.replace(/:$/, ''); cab = null; continue; }
+        ignoradas.push(l); continue;
+      }
+
+      // nome
+      let nome = '';
+      if (multi) {
+        const colsValor = new Set(valores.map((x) => x.col));
+        nome = cel.filter((c, i) => c && !colsValor.has(i) && !/^\s*\d+\s*$/.test(c) && !(cab && /unid|unit|tipo|medida/.test(cab[i] || '') && c.length < 12)).slice(0, 2).join(' — ');
+      } else {
+        nome = l.replace(RE_RS, ' ').replace(/(?:[:=\-–]\s*)?\d[\d.,]*(?:\s*(?:mil|k))?\s*(?:reais)?\s*$/i, ' ');
+      }
+      nome = nome.replace(/\b(a partir de|apartir de|a partir|desde|por apenas)\b/gi, ' ').replace(/\/\s*[^\s\d:]+/g, ' ').replace(/\bpor (hora|dia|diaria|diária|video|vídeo|foto|pagina|página|unidade|peça|peca|arte|post|mes|mês|minuto|item)\b/gi, ' ');
+      for (let k = 0; k < 4; k++) nome = nome.replace(/(?:\s+|^)(?:a|ate|até|de|por|e|ou)\s*$/i, '').replace(/\s*[:=\-–—|,]+\s*$/, '').trim();
+      nome = nome.replace(/\s+/g, ' ').trim();
+      let fx = faixaQtd(nome) || faixaQtd(l);
+      if (fx) { const nn = semAcento(nome).toLowerCase(), p0 = nn.indexOf(fx.txt); const resto = p0 >= 0 ? nn.slice(0, p0) + nn.slice(p0 + fx.txt.length) : nn; if (!(p0 === 0 || p0 < 0 || tokens(resto).length === 0 || /^\s*(posts?|artes?|pecas?|unidades?|itens?)\b/.test(resto))) fx = null; }
+      let nomeLimpo = nome;
+      if (fx && fx.txt) nomeLimpo = semAcento(nome).toLowerCase().includes(fx.txt) ? nome.slice(0, semAcento(nome).toLowerCase().indexOf(fx.txt)) + nome.slice(semAcento(nome).toLowerCase().indexOf(fx.txt) + fx.txt.length) : nome;
+      nomeLimpo = nomeLimpo.replace(/\b(cada|por unidade|unidade|un|und)\b/gi, '').replace(/[()\[\]]/g, ' ').replace(/^[\s:,\-–]+|[\s:,\-–]+$/g, '').replace(/\s+/g, ' ').trim();
+      const unidade = unidadeDe(l + ' ' + (cab ? cab.join(' ') : ''));
+      const aPartir = /a partir|apartir|desde|minimo/i.test(semAcento(l));
+
+      // Linha só de faixa ("6 a 10: R$ 70") -> pertence ao item anterior
+      if (fx && tokens(nomeLimpo).length === 0 && pend) {
+        const novo = { nome: pend, secao: secao, valor: valores[0].v, faixaValor: null, aPartir: false, unidade: 'un', pacoteQtd: 0, faixas: [{ min: fx.min, max: fx.max, valor: valores[0].v }], variantes: null, tk: tokens(pend), chave: chaveDe(pend) };
+        itens.push(novo); ultimo = novo; pend = ''; continue;
+      }
+      if (pend) { secao = pend; pend = ''; }
+      if (fx && tokens(nomeLimpo).length === 0 && ultimo) {
+        ultimo.faixas.push({ min: fx.min, max: fx.max, valor: valores[0].v });
+        if (ultimo.unidade === 'fixo') ultimo.unidade = 'un';
+        continue;
+      }
+      if (!tokens(nomeLimpo).length) {
+        if (secao) nomeLimpo = secao; else { ignoradas.push(l); continue; }
+      }
+      // pacote: "Pacote 10 posts", "10 posts por R$ 700", "Combo com 4 reels"
+      let pacoteQtd = 0;
+      const nl = semAcento(nomeLimpo).toLowerCase(); const mp = nl.match(/\b(?:pacote|combo|kit|plano)\b[^\d]{0,20}?(\d+)\s+([a-z]+)/) || nl.match(/^(\d+)\s+([a-z]+)/);
+      if (mp && !fx && +mp[1] > 1 && +mp[1] < 1000 && !/hora|dia|mes|minuto|seg|ano/.test(mp[2])) pacoteQtd = +mp[1];
+
+      const sec = secao && !tokens(nomeLimpo).some((w) => tokens(secao).includes(w)) ? secao : '';
+      let variantes = null;
+      if (multi && valores.length > 1 && cab) {
+        variantes = valores.map((x) => ({ nome: (cabOrig[x.col] || '').trim(), valor: x.v }));
+        // "unitário" x "total": fica com o unitário
+        const vn = variantes.map((x) => semAcento(x.nome).toLowerCase()); const iu = vn.findIndex((x) => /unit|cada|valor un|preco un/.test(x));
+        if (iu >= 0 && vn.some((x) => /total/.test(x))) { valores = [valores[iu]]; variantes = null; }
+      }
+      if (!multi && valores.length >= 2) {
+        const resto = l.slice(l.indexOf(':') + 1);
+        const vs = [...resto.matchAll(/([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ ]{1,24}?)\s*R\$\s*(\d[\d.,]*)/g)].map((m) => ({ nome: m[1].trim(), valor: num(m[2]) })).filter((x) => !/^(a|ate|até|de|e|ou|cada|partir de|a partir de)$/i.test(x.nome));
+        if (vs.length >= 2 && l.indexOf(":") > 0) { variantes = vs; nomeLimpo = l.slice(0, l.indexOf(":")).trim(); }
+      }
+      const faixaValor = !variantes && valores.length === 2 && /\d\s*(?:a|ate|-|–)\s*(?:R\$\s*)?\d/i.test(semAcento(l).replace(/\s+/g, ' ')) ? { min: Math.min(valores[0].v, valores[1].v), max: Math.max(valores[0].v, valores[1].v) } : null;
+      const it = {
+        nome: nomeLimpo, secao: sec, valor: faixaValor ? faixaValor.min : valores[0].v, faixaValor, aPartir,
+        unidade: pacoteQtd ? 'pacote' : unidade, pacoteQtd, faixas: [], variantes, tk: tokens(nomeLimpo + ' ' + sec), chave: chaveDe(nomeLimpo),
+      };
+      if (fx) {
+        const ex = itens.find((x) => x.nome.toLowerCase() === nomeLimpo.toLowerCase());
+        if (ex) { ex.faixas.push({ min: fx.min, max: fx.max, valor: it.valor }); if (ex.unidade === 'fixo') ex.unidade = 'un'; ultimo = ex; continue; }
+        it.faixas.push({ min: fx.min, max: fx.max, valor: it.valor }); if (it.unidade === 'fixo') it.unidade = 'un';
+      }
+      itens.push(it); ultimo = it;
+    }
+    return { itens, ignoradas };
+  }
+
+  const fmt = (v) => 'R$ ' + Math.round(v).toLocaleString('pt-BR');
+  function precoUnit(it, qtd) {
+    if (it.faixas.length) {
+      const f = it.faixas.find((x) => qtd >= x.min && qtd <= x.max) || it.faixas.slice().sort((a, b) => b.min - a.min).find((x) => qtd >= x.min) || it.faixas[0];
+      return f.valor;
+    }
+    return it.valor;
+  }
+  // texto legível, uma linha por item (o que o app mostra e o que vai pra IA)
+  const SUF = { un: ' cada', hora: ' por hora', dia: ' por diária', mes: ' por mês', pagina: ' por página', min: ' por minuto', fixo: '', pacote: '' };
+  const faixaTxt = (f) => (f.max === Infinity ? f.min + '+' : f.min + ' a ' + f.max);
+  // valor resumido de um item (para mostrar na tela)
+  function resumo(it) {
+    if (it.variantes) return it.variantes.map((v) => (v.nome || 'opção') + ' ' + fmt(v.valor)).join(' · ');
+    if (it.faixas.length > 1 || (it.faixas.length && it.faixas[0].max !== Infinity)) return it.faixas.map((f) => faixaTxt(f) + ': ' + fmt(f.valor)).join(' · ') + ' cada';
+    if (it.faixaValor) return fmt(it.faixaValor.min) + ' a ' + fmt(it.faixaValor.max) + (SUF[it.unidade] || '');
+    return (it.aPartir ? 'a partir de ' : '') + fmt(it.valor) + (SUF[it.unidade] || '');
+  }
+  // texto organizado, que volta a ser lido igual pelo próprio motor (é o que fica salvo e vai para o servidor)
+  function precosTexto(itens) {
+    const out = []; let sec = null;
+    for (const it of itens) {
+      if ((it.secao || '') !== (sec || '')) { if (it.secao) { if (out.length) out.push(''); out.push(it.secao.toUpperCase()); } sec = it.secao || ''; }
+      if (it.faixas.length > 1 || (it.faixas.length && it.faixas[0].max !== Infinity)) { out.push(it.nome); it.faixas.forEach((f) => out.push('  ' + faixaTxt(f) + ': ' + fmt(f.valor) + ' cada')); continue; }
+      out.push(it.nome + ': ' + resumo(it));
+    }
+    return out.join('\n');
+  }
+
+  // Quantidade escrita perto de uma palavra no texto: "10 posts", "três vídeos", "site de 5 páginas"
+  function qtdPerto(palavrasBrutas, idx) {
+    for (let k = idx - 1; k >= Math.max(0, idx - 3); k--) {
+      const w = palavrasBrutas[k];
+      if (/^\d{1,4}$/.test(w)) return +w;
+      if (NUMS[w]) return NUMS[w];
+      if (!STOP.has(raiz(w)) && !/^(x|novos?|novas?|artes?|pecas?|posts?|mais)$/.test(w)) break;
+    }
+    const w2 = palavrasBrutas[idx + 1];
+    if (w2 && /^x?\d{1,4}x?$/.test(w2) && /x/.test(w2)) return +w2.replace(/x/g, '');
+    return 0;
+  }
+
+  const PACOTE_RE = /\b(pacote|combo|plano|mensal|kit)\b/;
+  // Cada item tem uma palavra principal (a primeira do nome). Ela precisa aparecer no texto.
+  function candidatos(itens, rzTexto) {
+    const out = [];
+    for (const it of itens) {
+      const ch = it.chave || chaveDe(it.nome); if (!ch.length) continue;
+      if (!rzTexto.includes(ch[0])) continue;
+      const pres = ch.filter((w) => rzTexto.includes(w)).length;
+      out.push({ item: it, score: pres / ch.length, cab: ch[0] });
+    }
+    return out;
+  }
+  function escolher(cands, textoSemAc, qtd) {
+    // por palavra principal, fica o item mais completo; pacote só quando o texto fala em pacote ou a quantidade bate
+    const porCab = {};
+    for (const c of cands) (porCab[c.cab] = porCab[c.cab] || []).push(c);
+    const fim = [];
+    for (const cab in porCab) {
+      let g = porCab[cab];
+      const pac = g.filter((c) => c.item.unidade === 'pacote'), nPac = g.filter((c) => c.item.unidade !== 'pacote');
+      const q = qtd(cab);
+      const quer = pac.find((c) => PACOTE_RE.test(textoSemAc) || (q && q === c.item.pacoteQtd));
+      if (quer) g = [quer]; else if (nPac.length) g = nPac;
+      g.sort((a, b) => b.score - a.score || (b.item.chave || []).length - (a.item.chave || []).length);
+      // itens da mesma palavra principal com outras palavras também presentes (ex: "Post feed" e "Post carrossel") entram se tiverem score cheio
+      fim.push(g[0]);
+      g.slice(1).forEach((c) => { if (c.score === 1 && (c.item.chave || []).length > 1 && c.item.unidade !== 'pacote' && g[0].score === 1 && (g[0].item.chave || []).length > 1) fim.push(c); });
+    }
+    return fim;
+  }
+  const NAO_MULT = ['hora', 'dia', 'min', 'mes'];
+  function calcular(it, qtd, informada) {
+    if (it.unidade === 'pacote') { const pac = Math.max(1, Math.ceil(qtd / it.pacoteQtd)); return { unit: it.valor, total: it.valor * pac, qtd, descricao: it.nome + (pac > 1 ? ' (' + pac + 'x)' : '') }; }
+    const mult = !NAO_MULT.includes(it.unidade) && (['un', 'pagina'].includes(it.unidade) || it.faixas.length || (informada && qtd > 1 && qtd < 50));
+    const unit = precoUnit(it, qtd);
+    return { unit, total: mult ? unit * qtd : unit, qtd: mult ? qtd : 1, descricao: (mult && qtd > 1 ? qtd + ' × ' : '') + it.nome };
+  }
+  function precosCasar(itens, briefing) {
+    const semAc = semAcento(briefing).toLowerCase();
+    const brutas = semAc.replace(/(\d)\s*x\b/g, '$1 ').split(/[^a-z0-9]+/).filter(Boolean);
+    const rz = brutas.map(raiz);
+    const qtd = (w) => { let i = -1; while ((i = rz.indexOf(w, i + 1)) >= 0) { const q = qtdPerto(brutas, i); if (q) return q; } if (w === 'pagina') { const m = semAc.match(/(\d+)\s*(?:paginas|telas|secoes)/); if (m) return +m[1]; } return 0; };
+    return escolher(candidatos(itens, rz), semAc, qtd).map((c) => {
+      const q = qtd(c.cab);
+      return { item: c.item, qtdInformada: !!q, ...calcular(c.item, q || 1, !!q) };
+    });
+  }
+
+  function blocoCasados(casados) {
+    const fixos = casados.filter((c) => !['hora', 'dia', 'min'].includes(c.item.unidade) && !c.item.variantes && !c.item.faixaValor);
+    if (!fixos.length) return '';
+    return fixos.map((c) => '- ' + c.descricao + ' | ' + fmt(c.total) + (c.item.unidade === 'mes' ? ' por mês' : '') + (c.qtd > 1 && c.item.unidade !== 'pacote' ? ' (' + c.qtd + ' x ' + fmt(c.unit) + ')' : '')).join('\n');
+  }
+
+  // Confere o BLOCO 5 que a IA escreveu: troca valores de itens da tabela e refaz TOTAL, FINAL e PARCELAMENTO.
+  function precosCorrigir(saida, itens, briefing) {
+    const ini = saida.search(/SERVICOS:/i); if (ini < 0) return { texto: saida, trocas: 0 };
+    const fimRel = saida.slice(ini).search(/\n\s*(?:BLOCO\s*6|O QUE N[AÃ]O|\[?CATEGORIA|#)/i);
+    const fim = fimRel < 0 ? saida.length : ini + fimRel;
+    let bloco = saida.slice(ini, fim);
+    const casados = itens && itens.length ? precosCasar(itens, briefing) : [];
+    let trocas = 0, soma = 0, achou = 0;
+    bloco = bloco.replace(/^(.+?)\s*\|\s*R\$\s*([\d.,]+)\s*$/gm, (lin, nome, val) => {
+      if (/^(TOTAL|DESCONTO|FINAL|PAGAMENTO|PARCELAMENTO)\b/i.test(nome.trim())) return lin;
+      let v = num(val);
+      const br = semAcento(nome).toLowerCase().replace(/(\d)\s*x\b/g, '$1 ').split(/[^a-z0-9]+/).filter(Boolean), rzl = br.map(raiz);
+      const nomesCasados = casados.map((c) => c.item);
+      const cl = escolher(candidatos(nomesCasados, rzl), semAcento(nome).toLowerCase(), () => 0)[0];
+      if (cl && cl.item.variantes) {
+        const vals = cl.item.variantes.map((x) => x.valor);
+        if (!vals.some((x) => Math.round(x) === Math.round(v))) { const perto = vals.reduce((a, b) => (Math.abs(b - v) < Math.abs(a - v) ? b : a)); trocas++; v = perto; }
+      } else if (cl && cl.item.faixaValor && !NAO_MULT.includes(cl.item.unidade)) {
+        const fv = cl.item.faixaValor; if (v < fv.min || v > fv.max) { trocas++; v = Math.min(fv.max, Math.max(fv.min, v)); }
+      } else if (cl && !NAO_MULT.includes(cl.item.unidade)) {
+        const ref = casados.find((c) => c.item === cl.item);
+        let q = 0; const i = rzl.indexOf(cl.cab); if (i >= 0) q = qtdPerto(br, i);
+        if (!q) { const m = nome.match(/\((\d+)[^)]*\)|x\s*(\d+)\b|(\d+)\s*x\b/i); if (m) q = +(m[1] || m[2] || m[3]); }
+        const certo = q ? calcular(cl.item, q, true).total : ref.total;
+        if (Math.round(certo) !== Math.round(v)) { trocas++; v = certo; }
+      }
+      soma += v; achou++;
+      return nome.trimEnd() + ' | ' + fmt(v);
+    });
+    if (!achou) return { texto: saida, trocas: 0 };
+    const dm = bloco.match(/DESCONTO:\s*([\d.,]+)\s*%/i); const desc = dm ? num(dm[1]) : 0;
+    const dvm = !dm && bloco.match(/DESCONTO:\s*R\$\s*([\d.,]+)/i); const descV = dvm ? num(dvm[1]) : 0;
+    const final = Math.round(desc ? soma * (1 - desc / 100) : soma - descV);
+    bloco = bloco.replace(/TOTAL:\s*R\$\s*[\d.,]+/i, 'TOTAL: ' + fmt(soma)).replace(/FINAL:\s*R\$\s*[\d.,]+/i, 'FINAL: ' + fmt(final));
+    bloco = bloco.replace(/(PARCELAMENTO:[^\n]*?)(\d+)\s*x\s*(?:de\s*)?R\$\s*[\d.,]+/i, (m, a, n) => a + n + 'x de ' + fmt(final / +n));
+    bloco = bloco.replace(/(PAGAMENTO:[^\n]*?)(\d+)\s*%\s*(?:de entrada|entrada)?\s*\(?R\$\s*[\d.,]+\)?/i, (m) => m.replace(/R\$\s*[\d.,]+/, (x) => { const p = +(m.match(/(\d+)\s*%/) || [])[1] || 0; return p ? fmt(final * p / 100) : x; }));
+    return { texto: saida.slice(0, ini) + bloco + saida.slice(fim), trocas };
+  }
+
+  return { parse: precosParse, texto: precosTexto, resumo, casar: precosCasar, blocoCasados, corrigir: precosCorrigir, num, tokens };
+})();
+
+function blocoMeusPrecos(txt, briefing) {
+  const bruto = String(txt || '').replace(/[<>`]/g, '').replace(/\r/g, '').trim().slice(0, 8000);
+  if (!bruto) return '';
+  let itens = [], organizado = bruto, calculados = '';
+  try { itens = PRECOS.parse(bruto).itens; if (itens.length) organizado = PRECOS.texto(itens); calculados = PRECOS.blocoCasados(PRECOS.casar(itens, briefing || '')); } catch (e) {}
   return `
 
 TABELA DE PREÇOS DO PROFISSIONAL (PRIORIDADE MÁXIMA NO BLOCO 5):
 O profissional cadastrou os próprios preços. Eles substituem qualquer referência de mercado ou de nível:
 """
-${t}
-"""
+${organizado.slice(0, 6000)}
+"""` + (calculados ? `
+VALORES JÁ CALCULADOS PELA TABELA PARA ESTE PEDIDO (copie nas linhas de SERVICOS com o mesmo nome, a mesma quantidade e o mesmo valor; não arredonde nem mude):
+${calculados}
+` : '') + `
 Como usar:
-- Quando um serviço do escopo estiver na tabela, use EXATAMENTE o valor dela (multiplique pela quantidade quando fizer sentido, ex: 3 artes x R$ 80).
+- Quando um serviço do escopo estiver na tabela, use EXATAMENTE o valor dela. Quantidade vezes o valor unitário: escreva a quantidade no nome da linha (ex: "10 posts para o feed | R$ 750").
+- Faixas por quantidade (ex: "1 a 5", "6 a 15"): use o valor da faixa em que a quantidade pedida cai, para todas as unidades.
+- Opções (ex: Básico, Padrão, Premium): escolha a opção que combina com o tamanho do pedido e use o valor exato dela.
+- Pacote: use o pacote só quando o cliente pedir a quantidade do pacote ou falar em pacote/plano mensal.
 - Se a tabela trouxer valor por hora ou por diária, estime as horas ou diárias de cada serviço e multiplique por esse valor.
 - Serviço que não está na tabela: estime um valor coerente com os preços dela (mesmo patamar), nunca com a média do mercado.
-- Se houver "a partir de" ou faixa, use o valor dentro da faixa que combina com o tamanho do pedido.
+- Se houver "a partir de" ou faixa de valor, use um valor dentro da faixa que combina com o tamanho do pedido.
 - Não mencione a tabela no texto da proposta; o cliente vê apenas os valores.
 - O orçamento citado pelo cliente não muda os preços da tabela: se não couber, mantenha os preços e ajuste o escopo sugerido nas perguntas.`;
 }
@@ -1178,7 +1513,7 @@ async function gerarProposta(env, payload, msg) {
     String(payload.designerRole || 'prestador de serviços').slice(0, 80),
     String(payload.designerLevel || 'pleno'),
     area
-  ) + blocoMeusPrecos(payload.meusPrecos) + blocoVersaoMenor(payload);
+  ) + blocoMeusPrecos(payload.meusPrecos, msg) + blocoVersaoMenor(payload);
 
   // Versões antigas do app mandam só a mensagem. Nesse caso, monta o cabeçalho aqui.
   const texto = msg.startsWith('ORÇAMENTO DE:')
@@ -1200,7 +1535,12 @@ async function gerarProposta(env, payload, msg) {
     }, g.sobrecarga ? 503 : 400);
   }
 
-  const saida = g.texto;
+  let saida = g.texto;
+  // Confere o investimento por regras: valores da tabela do profissional e as contas de TOTAL, FINAL e parcelas.
+  try {
+    const itensTab = payload.meusPrecos ? PRECOS.parse(String(payload.meusPrecos).slice(0, 8000)).itens : [];
+    saida = PRECOS.corrigir(saida, itensTab, msg).texto;
+  } catch (e) {}
   // A IA recusou: o pedido não era de orçamento de serviço.
   if (saida.trim().toUpperCase().startsWith('FORA_DO_ESCOPO')) {
     return json({
