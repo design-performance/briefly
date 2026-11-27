@@ -567,6 +567,13 @@ async function linkPago(env, { id, comprovante }) {
   if (r.aprovado_email) { try { await enviarEmail(env, { para: r.aprovado_email, assunto: 'Comprovante enviado · ' + (d.projectTitle || 'proposta'), html: linkEmailCaixa('Comprovante enviado', 'Olá, ' + esc(String(r.aprovado_nome || '').split(' ')[0]) + '. Seu comprovante do Pix da proposta <b>' + esc(d.projectTitle || '') + '</b> foi enviado para <b>' + esc(d.designerName || 'o profissional') + '</b> em ' + esc(new Date(agora).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })) + '. Ele está anexado aqui como registro.<br><br>Assim que o valor cair na conta, ' + esc(d.designerName || 'o profissional') + ' confirma e você recebe outro email.', ['Ver a proposta', LINK_PUBLICO + '/p/' + r.id]), anexo: { content: dados, name: nome } }); } catch (e) {} }
   return json({ ok: true });
 }
+// Cópia (duplicada sem gastar) paga 1 crédito na primeira vez que sai para o cliente.
+async function acaoCobrarCopia(env, payload) {
+  const sp = await (await acaoSpend(env, { code: payload.code })).json();
+  if (!sp.ok || !sp.ticket) return json({ ok: false, semCredito: true, motivo: sp.motivo || 'Seus créditos acabaram.' });
+  await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(sp.ticket).run();
+  return json({ ok: true, credits: sp.credits });
+}
 // Profissional abre o comprovante no app.
 async function linkComprovante(env, { code, id }) {
   const r = await linkDono(env, code, id);
@@ -2801,7 +2808,7 @@ async function estourou(env, chave, max, segundos) {
 const devagar = () => json({ ok: false, valid: false, motivo: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.', error: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.' }, 429);
 
 const ACOES_EMAIL = new Set(['signup', 'recover', 'login-link', 'ge-entrar']);
-const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate', 'link-pago-confirmar', 'link-liberar-pix', 'gerar-opcoes', 'link-comprovante']);
+const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate', 'link-pago-confirmar', 'link-liberar-pix', 'gerar-opcoes', 'link-comprovante', 'cobrar-copia']);
 const ACOES_ADMIN = new Set(['admin', 'sync', 'admin-lista', 'admin-salvar', 'admin-modelos', 'admin-modelo-salvar', 'admin-modelo-apagar', 'admin-enviar', 'admin-reenviar']);
 const ACOES_CLIENTE = new Set(['link-aprovar', 'link-ajuste', 'link-recusar', 'link-pago']);
 
@@ -2951,6 +2958,7 @@ export default {
         case 'link-pago-confirmar': return await linkConfirmarPago(env, payload);
         case 'link-liberar-pix':    return await linkLiberarPix(env, payload);
         case 'link-comprovante':    return await linkComprovante(env, payload);
+        case 'cobrar-copia':   return await acaoCobrarCopia(env, payload);
         case 'gerar-opcoes':   return await acaoGerarOpcoes(env, payload);
         case 'hist-carregar':  return await histCarregar(env, payload);
         case 'hist-salvar':    return await histSalvar(env, payload);
