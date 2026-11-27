@@ -839,6 +839,7 @@ async function acaoSpend(env, { code, refund, _ip }) {
 
   const agora = new Date().toISOString();
   await debTabela(env);
+  await devolverTravados(env, codigo);
 
   if (refund) {
     // Só devolve um débito real, recente e que ainda não virou proposta.
@@ -882,6 +883,13 @@ async function debTabela(env) {
   debTabelaOk = true;
 }
 // Devolve o crédito de um débito, uma vez só. Retorna o saldo novo ou null.
+// Geração que travou no meio (conexão caiu, aba fechou): depois de 4 minutos o crédito volta sozinho.
+async function devolverTravados(env, codigo) {
+  try {
+    const rs = await env.DB.prepare("SELECT id FROM debitos WHERE codigo = ? AND estado = 'gerando' AND criado_em < ? LIMIT 5").bind(codigo, Math.floor(Date.now() / 1000) - 240).all();
+    for (const d of (rs.results || [])) await devolverDebito(env, d.id, 'gerando');
+  } catch (e) {}
+}
 async function devolverDebito(env, id, deEstado) {
   const m = await env.DB.prepare("UPDATE debitos SET estado = 'devolvido' WHERE id = ? AND estado = ?").bind(id, deEstado).run();
   if (!m.meta || m.meta.changes === 0) return null;
