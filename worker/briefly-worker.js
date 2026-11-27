@@ -362,7 +362,7 @@ let linkTabelaOk = false;
 async function linkTabela(env) {
   if (linkTabelaOk) return;
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS propostas_link (id TEXT PRIMARY KEY, codigo TEXT, email_prof TEXT, dados TEXT, versao INTEGER DEFAULT 1, status TEXT, criado_em TEXT, atualizado_em TEXT, visto_em TEXT, aprovado_em TEXT, aprovado_nome TEXT, aprovado_email TEXT, ajuste_texto TEXT, ajuste_em TEXT, expira_em TEXT)').run();
-  for (const c of ['recusado_em TEXT', 'recusa_texto TEXT', 'aviso_ok INTEGER', 'aviso_erro TEXT', 'retomada_em TEXT', 'opcao_escolhida INTEGER', 'termos_aceitos INTEGER']) { try { await env.DB.prepare('ALTER TABLE propostas_link ADD COLUMN ' + c).run(); } catch (e) {} }
+  for (const c of ['recusado_em TEXT', 'recusa_texto TEXT', 'aviso_ok INTEGER', 'aviso_erro TEXT', 'retomada_em TEXT', 'opcao_escolhida INTEGER', 'termos_aceitos INTEGER', 'pix_liberado_em TEXT', 'pago_informado_em TEXT', 'pago_confirmado_em TEXT']) { try { await env.DB.prepare('ALTER TABLE propostas_link ADD COLUMN ' + c).run(); } catch (e) {} }
   linkTabelaOk = true;
 }
 // Página de prévia para WhatsApp/Instagram: robôs não rodam JS, então o título,
@@ -399,7 +399,7 @@ function linkNovoId() {
 const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function linkPublico(r) {
   let d = {}; try { d = JSON.parse(r.dados || '{}'); } catch (e) {}
-  return { ok: true, id: r.id, versao: r.versao, status: r.status, dados: d, aprovadoEm: r.aprovado_em, aprovadoNome: r.aprovado_nome, opcaoEscolhida: r.opcao_escolhida == null ? null : r.opcao_escolhida, ajusteEm: r.ajuste_em, expiraEm: r.expira_em || null, expirada: !!(r.expira_em && r.expira_em < new Date().toISOString()) };
+  return { ok: true, id: r.id, versao: r.versao, status: r.status, dados: d, aprovadoEm: r.aprovado_em, aprovadoNome: r.aprovado_nome, opcaoEscolhida: r.opcao_escolhida == null ? null : r.opcao_escolhida, pixLiberado: !!r.pix_liberado_em || (r.status === 'aprovada' && !!(d.fechamento && d.fechamento.pixChave) && (d.fechamento || {}).pixQuando !== 'depois'), pagoInformadoEm: r.pago_informado_em || null, pagoConfirmadoEm: r.pago_confirmado_em || null, ajusteEm: r.ajuste_em, expiraEm: r.expira_em || null, expirada: !!(r.expira_em && r.expira_em < new Date().toISOString()) };
 }
 async function linkSalvar(env, { code, id, dados, validadeDias }) {
   await linkTabela(env);
@@ -468,6 +468,42 @@ async function linkRecusar(env, { id, nome, texto }) {
   await linkAvisar(env, r, 'Proposta recusada: ' + (d.projectTitle || 'sua proposta'), (n ? '<b>' + esc(n) + '</b> recusou' : 'O cliente recusou') + ' a proposta <b>' + esc(d.projectTitle || '') + '</b>.' + (t ? '<br><br>Motivo:<div style="background:#f7f6f3;border-radius:12px;padding:14px 16px;margin-top:6px">' + esc(t) + '</div>' : '') + '<br>Ela já aparece como recusada no seu painel.');
   return json({ ok: true });
 }
+// Resumo do que foi contratado, igual para cliente e profissional.
+function linkContrato(d, r, extra) {
+  const fc = d.fechamento || {};
+  const linhas = (txt) => String(txt || '').split('\n').map((l) => l.replace(/^[-•*\d.\s]+/, '').trim()).filter(Boolean);
+  const inv = String(d.catInvestimento || '');
+  const servs = inv.split('\n').map((l) => l.match(/^[-•*\s]*(.+?)\s*\|\s*(R\$\s*[\d.,]+)/)).filter(Boolean).map((m) => [m[1], m[2]]);
+  const final = (inv.match(/FINAL[:\s]*(R\$\s*[\d.,]+)/i) || [])[1] || d.statFinal || '';
+  const pag = (inv.match(/PAGAMENTO:\s*([^\n]+)/i) || [])[1] || '';
+  const nF = (v) => { const m = String(v || '').match(/([\d.]+(?:,\d+)?)/); return m ? Number(m[1].replace(/\./g, '').replace(',', '.')) : 0; };
+  const pct = Number(fc.entradaPct) > 0 && Number(fc.entradaPct) <= 100 ? Number(fc.entradaPct) : 0;
+  const entrada = pct && nF(final) ? 'R$ ' + (Math.round(nF(final) * pct) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) : '';
+  const box = (tit, html) => '<div style="margin:18px 0 0"><div style="font:bold 11px Arial,sans-serif;letter-spacing:1.5px;color:#86837b;text-transform:uppercase;margin-bottom:8px">' + tit + '</div>' + html + '</div>';
+  const quando = r.aprovado_em ? new Date(r.aprovado_em).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  let h = '';
+  h += box('Partes', '<table style="width:100%;border-collapse:collapse;font-size:14px"><tr><td style="padding:6px 0;color:#86837b;width:110px">Contratante</td><td style="padding:6px 0"><b>' + esc(r.aprovado_nome || '') + '</b>' + (r.aprovado_email ? '<br>' + esc(r.aprovado_email) : '') + '</td></tr><tr><td style="padding:6px 0;color:#86837b">Contratado</td><td style="padding:6px 0"><b>' + esc(d.designerName || 'Profissional') + '</b>' + (d.designerRole ? '<br>' + esc(d.designerRole) : '') + (extra && extra.emailProf ? '<br>' + esc(extra.emailProf) : '') + '</td></tr></table>');
+  h += box('O que foi contratado', '<div style="font-size:16px;font-weight:bold;margin-bottom:6px">' + esc(d.projectTitle || 'Proposta') + (extra && extra.rotulo && String(d.projectTitle || '').toLowerCase().indexOf(String(extra.rotulo).toLowerCase()) < 0 ? ' <span style="color:#3b5bff">· opção ' + esc(extra.rotulo) + '</span>' : '') + '</div>' + (linhas(d.catEscopo).length ? '<ul style="margin:0;padding-left:18px;font-size:14px;line-height:1.6">' + linhas(d.catEscopo).slice(0, 25).map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : ''));
+  if (servs.length) h += box('Valores', '<table style="width:100%;border-collapse:collapse;font-size:14px">' + servs.map(([n, v]) => '<tr><td style="padding:6px 0;border-bottom:1px solid #efeee9">' + esc(n) + '</td><td style="padding:6px 0;border-bottom:1px solid #efeee9;text-align:right;white-space:nowrap">' + esc(v) + '</td></tr>').join('') + '<tr><td style="padding:10px 0;font-weight:bold">Valor final</td><td style="padding:10px 0;text-align:right;font-weight:bold;font-size:17px">' + esc(final) + '</td></tr></table>');
+  else if (final) h += box('Valor final', '<div style="font-size:18px;font-weight:bold">' + esc(final) + '</div>');
+  const pg = [pag && esc(pag), entrada && ('Entrada de ' + pct + '%: <b>' + esc(entrada) + '</b>'), fc.pixChave && (fc.pixQuando === 'depois' && !(extra && extra.pixLiberado) ? 'Pix: enviado por email pelo profissional quando o trabalho for começar' : 'Pix: <b>' + esc(fc.pixChave) + '</b>' + (fc.pixNome ? ' (' + esc(fc.pixNome) + ')' : ''))].filter(Boolean);
+  if (pg.length) h += box('Pagamento', '<div style="font-size:14px;line-height:1.7">' + pg.join('<br>') + '</div>');
+  if (linhas(d.catExcluido).length) h += box('Não incluído', '<div style="font-size:13px;line-height:1.6;color:#555">' + linhas(d.catExcluido).slice(0, 12).map(esc).join(' · ') + '</div>');
+  if (fc.termos) h += box('Termos aceitos', '<div style="white-space:pre-wrap;font-size:13px;line-height:1.55;background:#f7f6f3;border-radius:12px;padding:12px 14px;color:#322f2c">' + esc(fc.termos) + '</div>');
+  h += '<div style="margin-top:18px;font-size:12px;color:#86837b">Aprovado pelo link em ' + esc(quando) + ' (horário de Brasília). Registro da proposta: ' + esc(r.id) + ', versão ' + esc(r.versao || 1) + '.</div>';
+  return h;
+}
+function linkEmailCaixa(titulo, corpo, botao) {
+  return '<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #eee;border-radius:16px;overflow:hidden">'
+    + '<div style="background:' + AZUL + ';color:#ffffff;padding:22px 24px;font-size:20px;font-weight:bold">' + esc(titulo) + '</div>'
+    + '<div style="padding:24px;color:#333;font-size:15px;line-height:1.6">' + corpo + (botao ? '<div style="margin-top:22px"><a href="' + botao[1] + '" style="background:#0e0d0c;color:#ffffff;text-decoration:none;padding:13px 24px;border-radius:999px;font-weight:bold;display:inline-block">' + esc(botao[0]) + '</a></div>' : '') + '</div></div>';
+}
+async function linkDados(r, oi) {
+  let d = {}; try { d = JSON.parse(r.dados || '{}'); } catch (e) {}
+  const ops = Array.isArray(d.opcoes) ? d.opcoes : [];
+  if (ops.length > 1 && oi != null && ops[oi]) { const o = ops[oi]; d = { ...d, ...o, rotuloEscolhido: o.rotulo || String(oi + 1) }; }
+  return d;
+}
 async function linkAprovar(env, { id, nome, email, opcao }) {
   await linkTabela(env);
   const r = await env.DB.prepare('SELECT * FROM propostas_link WHERE id = ?').bind(String(id || '')).first();
@@ -475,22 +511,73 @@ async function linkAprovar(env, { id, nome, email, opcao }) {
   if (r.expira_em && r.expira_em < new Date().toISOString()) return json({ ok: false, motivo: 'Esta proposta expirou. Peça uma nova ao profissional.' });
   const n = String(nome || '').trim().slice(0, 80);
   if (n.length < 2) return json({ ok: false, motivo: 'Digite seu nome para aprovar.' });
+  const em = String(email || '').trim().slice(0, 120);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(em)) return json({ ok: false, motivo: 'Digite seu email: é para onde vai a cópia do que você está contratando.' });
   if (r.status === 'aprovada') return json({ ok: true, ja: true });
   const agora = new Date().toISOString();
-  let d = {}; try { d = JSON.parse(r.dados || '{}'); } catch (e) {}
-  // Proposta com opções: o cliente escolhe uma e ela vira a aprovada.
-  const ops = Array.isArray(d.opcoes) ? d.opcoes : [];
+  let d0 = {}; try { d0 = JSON.parse(r.dados || '{}'); } catch (e) {}
+  const ops = Array.isArray(d0.opcoes) ? d0.opcoes : [];
   let oi = null;
   if (ops.length > 1) {
     oi = Number(opcao);
     if (!(oi >= 0 && oi < ops.length)) return json({ ok: false, motivo: 'Escolha uma das opções para aprovar.' });
-    const o = ops[oi] || {};
-    d = { ...d, projectTitle: o.projectTitle || d.projectTitle, statFinal: o.statFinal || d.statFinal };
   }
-  const termos = !!(d.fechamento && d.fechamento.termos);
-  await env.DB.prepare("UPDATE propostas_link SET status = 'aprovada', aprovado_em = ?, aprovado_nome = ?, aprovado_email = ?, opcao_escolhida = ?, termos_aceitos = ? WHERE id = ?").bind(agora, n, String(email || '').trim().slice(0, 120), oi, termos ? 1 : 0, r.id).run();
-  await linkAvisar(env, r, 'Proposta aprovada: ' + (d.projectTitle || 'sua proposta'), '<b>' + esc(n) + '</b> aprovou ' + (oi !== null ? 'a opção <b>' + esc((ops[oi] && ops[oi].rotulo) || String(oi + 1)) + '</b> da' : 'a') + ' proposta <b>' + esc(d.projectTitle || '') + '</b>' + (d.statFinal ? ' no valor de <b>' + esc(d.statFinal) + '</b>' : '') + '.' + (termos ? ' O cliente também aceitou os termos que você definiu.' : '') + (d.fechamento && d.fechamento.pixChave ? ' Ele viu a sua chave Pix para pagar a entrada.' : '') + (email ? '<br>Email do cliente: ' + esc(email) : '') + '<br><br>No Briefly, ela já aparece como aprovada no seu painel.');
+  const d = await linkDados(r, oi);
+  const fc = d.fechamento || {};
+  const termos = !!fc.termos;
+  const pixAgora = !!fc.pixChave && fc.pixQuando !== 'depois';
+  await env.DB.prepare("UPDATE propostas_link SET status = 'aprovada', aprovado_em = ?, aprovado_nome = ?, aprovado_email = ?, opcao_escolhida = ?, termos_aceitos = ?, pix_liberado_em = ? WHERE id = ?").bind(agora, n, em, oi, termos ? 1 : 0, pixAgora ? agora : null, r.id).run();
+  const r2 = { ...r, aprovado_em: agora, aprovado_nome: n, aprovado_email: em };
+  let emailProf = r.email_prof; if (!emailProf) { try { const u = await porCodigo(env.DB, r.codigo); emailProf = u && u.email; } catch (e) {} }
+  const contrato = linkContrato(d, r2, { rotulo: d.rotuloEscolhido, emailProf, pixLiberado: pixAgora });
+  // Profissional
+  await linkAvisar(env, r, 'Proposta aprovada: ' + (d.projectTitle || 'sua proposta'), '<b>' + esc(n) + '</b> aprovou ' + (oi !== null ? 'a opção <b>' + esc(d.rotuloEscolhido) + '</b> da' : 'a') + ' proposta <b>' + esc(d.projectTitle || '') + '</b>.' + (fc.pixChave ? (pixAgora ? ' O cliente já está vendo a sua chave Pix.' : ' A chave Pix fica guardada até você liberar no Briefly.') : '') + ' O cliente recebeu por email uma cópia igual a esta.' + contrato);
+  // Cliente
+  try {
+    await enviarEmail(env, { para: em, assunto: 'Você aprovou: ' + (d.projectTitle || 'proposta') + (d.designerName ? ' · ' + d.designerName : ''), html: linkEmailCaixa('Proposta aprovada', 'Olá, ' + esc(n.split(' ')[0]) + '. Esta é a sua cópia do que foi combinado com <b>' + esc(d.designerName || 'o profissional') + '</b>. Guarde este email.' + contrato, ['Ver a proposta', LINK_PUBLICO + '/p/' + r.id]) });
+  } catch (e) {}
+  return json({ ok: true, pixLiberado: pixAgora });
+}
+// Cliente avisa que fez o Pix.
+async function linkPago(env, { id }) {
+  await linkTabela(env);
+  const r = await env.DB.prepare('SELECT * FROM propostas_link WHERE id = ?').bind(String(id || '')).first();
+  if (!r || r.status !== 'aprovada') return json({ ok: false, motivo: 'Aprove a proposta antes de informar o pagamento.' });
+  if (r.pago_informado_em) return json({ ok: true, ja: true });
+  const agora = new Date().toISOString();
+  await env.DB.prepare('UPDATE propostas_link SET pago_informado_em = ? WHERE id = ?').bind(agora, r.id).run();
+  const d = await linkDados(r, r.opcao_escolhida);
+  await linkAvisar(env, r, 'Pix informado: ' + (d.projectTitle || 'proposta'), '<b>' + esc(r.aprovado_nome || 'O cliente') + '</b> avisou que fez o Pix da proposta <b>' + esc(d.projectTitle || '') + '</b>.<br><br>Confira no app do seu banco. Quando o dinheiro estiver lá, toque em <b>Confirmar recebimento</b> no Briefly: o cliente recebe a confirmação por email.');
   return json({ ok: true });
+}
+async function linkDono(env, code, id) {
+  const codigo = String(code || '').toUpperCase().trim();
+  if (!codigo) return null;
+  await linkTabela(env);
+  return env.DB.prepare('SELECT * FROM propostas_link WHERE id = ? AND codigo = ?').bind(String(id || ''), codigo).first();
+}
+// Profissional confirma que o dinheiro caiu.
+async function linkConfirmarPago(env, { code, id }) {
+  const r = await linkDono(env, code, id);
+  if (!r) return json({ ok: false, motivo: 'Proposta não encontrada.' });
+  if (r.status !== 'aprovada') return json({ ok: false, motivo: 'A proposta ainda não foi aprovada.' });
+  const agora = new Date().toISOString();
+  await env.DB.prepare('UPDATE propostas_link SET pago_confirmado_em = ?, pago_informado_em = COALESCE(pago_informado_em, ?) WHERE id = ?').bind(agora, agora, r.id).run();
+  const d = await linkDados(r, r.opcao_escolhida);
+  if (r.aprovado_email) { try { await enviarEmail(env, { para: r.aprovado_email, assunto: 'Pagamento confirmado · ' + (d.projectTitle || 'proposta'), html: linkEmailCaixa('Pagamento confirmado', '<b>' + esc(d.designerName || 'O profissional') + '</b> confirmou que recebeu o seu pagamento da proposta <b>' + esc(d.projectTitle || '') + '</b>. O trabalho segue conforme as etapas combinadas.', ['Ver a proposta', LINK_PUBLICO + '/p/' + r.id]) }); } catch (e) {} }
+  return json({ ok: true, em: agora });
+}
+// Profissional libera a chave Pix (quando escolheu mandar depois).
+async function linkLiberarPix(env, { code, id }) {
+  const r = await linkDono(env, code, id);
+  if (!r) return json({ ok: false, motivo: 'Proposta não encontrada.' });
+  if (r.status !== 'aprovada') return json({ ok: false, motivo: 'A proposta ainda não foi aprovada.' });
+  const d = await linkDados(r, r.opcao_escolhida); const fc = d.fechamento || {};
+  if (!fc.pixChave) return json({ ok: false, motivo: 'Esta proposta foi enviada sem chave Pix.' });
+  const agora = new Date().toISOString();
+  await env.DB.prepare('UPDATE propostas_link SET pix_liberado_em = ? WHERE id = ?').bind(agora, r.id).run();
+  if (r.aprovado_email) { try { await enviarEmail(env, { para: r.aprovado_email, assunto: 'Pix para começar · ' + (d.projectTitle || 'proposta'), html: linkEmailCaixa('Tudo pronto para começar', '<b>' + esc(d.designerName || 'O profissional') + '</b> liberou o pagamento da proposta <b>' + esc(d.projectTitle || '') + '</b>.<br><br>Chave Pix: <b>' + esc(fc.pixChave) + '</b>' + (fc.pixNome ? '<br>Em nome de: ' + esc(fc.pixNome) : '') + '<br><br>Depois de pagar, abra a proposta e toque em <b>Já fiz o Pix</b>.', ['Abrir a proposta', LINK_PUBLICO + '/p/' + r.id]) }); } catch (e) {} }
+  return json({ ok: true, em: agora });
 }
 async function linkAjuste(env, { id, nome, texto }) {
   await linkTabela(env);
@@ -509,7 +596,7 @@ async function linkStatus(env, { code }) {
   await linkTabela(env);
   const codigo = String(code || '').toUpperCase().trim();
   if (!codigo) return json({ ok: false, itens: [] });
-  const rs = await env.DB.prepare("SELECT id, status, versao, criado_em, visto_em, aprovado_em, aprovado_nome, ajuste_texto, ajuste_em, recusado_em, recusa_texto, aviso_ok, aviso_erro, json_extract(dados, '$.projectTitle') AS titulo, json_extract(dados, '$.statFinal') AS valor FROM propostas_link WHERE codigo = ? ORDER BY criado_em DESC LIMIT 300").bind(codigo).all();
+  const rs = await env.DB.prepare("SELECT id, status, versao, criado_em, visto_em, aprovado_em, aprovado_nome, aprovado_email, opcao_escolhida, pix_liberado_em, pago_informado_em, pago_confirmado_em, json_extract(dados, '$.fechamento.pixChave') AS pix_chave, json_extract(dados, '$.fechamento.pixQuando') AS pix_quando, ajuste_texto, ajuste_em, recusado_em, recusa_texto, aviso_ok, aviso_erro, json_extract(dados, '$.projectTitle') AS titulo, json_extract(dados, '$.statFinal') AS valor FROM propostas_link WHERE codigo = ? ORDER BY criado_em DESC LIMIT 300").bind(codigo).all();
   return json({ ok: true, itens: rs.results || [] });
 }
 
@@ -1467,6 +1554,7 @@ Como usar:
 // "Versão menor": o cliente achou caro. Refaz a proposta enxuta sem baixar o preço do trabalho.
 function blocoVersaoMenor(payload) {
   if (payload.variante === 'maior' && payload.base) return blocoVersaoMaior(payload);
+  if ((payload.variante === 'essencial' || payload.variante === 'recomendada') && payload.base) return blocoVersaoOpcao(payload);
   if (payload.variante !== 'menor' || !payload.base) return '';
   const base = String(payload.base).replace(/[<>`]/g, '').slice(0, 6000);
   return `
@@ -1484,6 +1572,57 @@ PROPOSTA BASE:
 """
 ${base}
 """`;
+}
+
+// Três opções: a proposta base vira a Premium (tudo o que o cliente pediu); aqui saem a Recomendada e a Essencial.
+function blocoVersaoOpcao(payload) {
+  const base = String(payload.base).replace(/[<>`]/g, '').slice(0, 6000);
+  const ess = payload.variante === 'essencial';
+  return `
+
+OPÇÃO ${ess ? 'ESSENCIAL' : 'RECOMENDADA'} (O CLIENTE VAI ESCOLHER ENTRE ESSENCIAL, RECOMENDADA E PREMIUM):
+Abaixo está a PROPOSTA BASE, que é a opção Premium: tudo o que o cliente pediu. Gere a opção ${ess ? 'Essencial' : 'Recomendada'}, no mesmo formato de 7 blocos:
+- Mantenha os MESMOS preços unitários e o mesmo valor por hora/diária. Nunca dê desconto no preço do trabalho.
+${ess
+  ? '- Essencial: só o mínimo para o pedido funcionar. Corte quantidades, extras, revisões e itens secundários até o FINAL ficar entre 40% e 55% menor que o da base.'
+  : '- Recomendada: o melhor custo-benefício. Mantenha o coração do pedido e tire só o que é extra ou pode vir depois, até o FINAL ficar entre 15% e 30% menor que o da base.'}
+- No BLOCO 1, use o mesmo título com " — ${ess ? 'Essencial' : 'Recomendada'}" no fim.
+- No BLOCO 2, comece o resumo com uma frase dizendo o que esta opção inclui em relação à Premium.
+- No BLOCO 6, liste primeiro o que ficou de fora em relação à Premium (pode ser contratado depois).
+- Ajuste etapas e prazo ao escopo.
+PROPOSTA BASE:
+"""
+${base}
+"""`;
+}
+
+async function acaoGerarOpcoes(env, payload) {
+  const msg = String(payload.clientMessage || '').trim();
+  if (!payload.base || String(payload.base).length < 50) return json({ ok: false, error: 'Abra uma proposta pronta para montar as opções.' }, 400);
+  const codigo = String(payload.code || '').toUpperCase().trim();
+  const u = codigo ? await porCodigo(env.DB, codigo) : null;
+  if (!u) return json({ ok: false, error: 'Entre no Briefly de novo.' }, 401);
+  if (u.status !== 'ativo') return json({ ok: false, error: 'Este código foi bloqueado.' }, 403);
+  if (expirou(u.expira_em)) return json({ ok: false, error: 'Seus créditos expiraram.' }, 403);
+  // Um crédito pelas duas opções novas: usa o débito que o app acabou de abrir ou debita agora.
+  await debTabela(env);
+  let debId = '';
+  const aberto = await env.DB.prepare("SELECT id FROM debitos WHERE codigo = ? AND estado = 'aberto' AND criado_em > ? ORDER BY criado_em DESC LIMIT 1").bind(codigo, Math.floor(Date.now() / 1000) - 900).first();
+  if (aberto) { const m = await env.DB.prepare("UPDATE debitos SET estado = 'gerando' WHERE id = ? AND estado = 'aberto'").bind(aberto.id).run(); if (m.meta && m.meta.changes === 1) debId = aberto.id; }
+  if (!debId) {
+    const sp = await (await acaoSpend(env, { code: codigo })).json();
+    if (!sp.ok || !sp.ticket) return json({ ok: false, error: 'Seus créditos acabaram.', semCredito: true }, 402);
+    await env.DB.prepare("UPDATE debitos SET estado = 'gerando' WHERE id = ?").bind(sp.ticket).run();
+    debId = sp.ticket;
+  }
+  const texto = msg.length >= 20 ? msg : 'Opções da proposta abaixo. O pedido original não está disponível; use a proposta base como referência.';
+  try {
+    const [a, b] = await Promise.all(['recomendada', 'essencial'].map(async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; }));
+    if (!a && !b) { await devolverDebito(env, debId, 'gerando'); return json({ ok: false, error: 'A IA não respondeu agora. Nenhum crédito foi cobrado. Tente de novo.' }, 503); }
+    await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(debId).run();
+    const uu = await porCodigo(env.DB, codigo);
+    return json({ ok: true, recomendada: a, essencial: b, credits: uu ? uu.creditos : null });
+  } catch (e) { await devolverDebito(env, debId, 'gerando'); throw e; }
 }
 
 function blocoVersaoMaior(payload) {
@@ -2616,9 +2755,9 @@ async function estourou(env, chave, max, segundos) {
 const devagar = () => json({ ok: false, valid: false, motivo: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.', error: 'Muitas tentativas seguidas. Espere alguns minutos e tente de novo.' }, 429);
 
 const ACOES_EMAIL = new Set(['signup', 'recover', 'login-link', 'ge-entrar']);
-const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate']);
+const ACOES_CODIGO = new Set(['validate', 'spend', 'generate', 'transcribe', 'exportou', 'hist-carregar', 'hist-salvar', 'link-salvar', 'link-status', 'ge-validate', 'link-pago-confirmar', 'link-liberar-pix', 'gerar-opcoes']);
 const ACOES_ADMIN = new Set(['admin', 'sync', 'admin-lista', 'admin-salvar', 'admin-modelos', 'admin-modelo-salvar', 'admin-modelo-apagar', 'admin-enviar', 'admin-reenviar']);
-const ACOES_CLIENTE = new Set(['link-aprovar', 'link-ajuste', 'link-recusar']);
+const ACOES_CLIENTE = new Set(['link-aprovar', 'link-ajuste', 'link-recusar', 'link-pago']);
 
 // Devolve uma resposta de bloqueio, ou null para seguir normalmente.
 async function protecao(env, request, acao, p) {
@@ -2762,6 +2901,10 @@ export default {
         case 'link-ajuste':    return await linkAjuste(env, payload);
         case 'link-recusar':   return await linkRecusar(env, payload);
         case 'link-status':    return await linkStatus(env, payload);
+        case 'link-pago':      return await linkPago(env, payload);
+        case 'link-pago-confirmar': return await linkConfirmarPago(env, payload);
+        case 'link-liberar-pix':    return await linkLiberarPix(env, payload);
+        case 'gerar-opcoes':   return await acaoGerarOpcoes(env, payload);
         case 'hist-carregar':  return await histCarregar(env, payload);
         case 'hist-salvar':    return await histSalvar(env, payload);
         default:           return json({ error: 'Ação desconhecida: ' + acao }, 400);
