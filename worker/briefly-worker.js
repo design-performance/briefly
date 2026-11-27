@@ -710,7 +710,7 @@ async function acaoLoginToken(env, { token, device }) {
 }
 
 // Valida código, registra dispositivo, devolve saldo.
-async function acaoValidate(env, { code, device }) {
+async function acaoValidate(env, { code, device, _membro }) {
   const codigo = String(code || '').toUpperCase().trim();
   const dev = String(device || '').trim();
   if (!codigo) return json({ valid: false, motivo: 'Informe um código.' });
@@ -722,7 +722,7 @@ async function acaoValidate(env, { code, device }) {
 
   const devices = String(u.devices || '').split(',').filter(Boolean);
   if (dev && !devices.includes(dev)) {
-    if (devices.length >= MAX_DEVICES) {
+    if (devices.length >= MAX_DEVICES + 2 * (await equipeContar(env, u.codigo))) {
       return json({ valid: false, motivo: 'Código já em uso em outros dispositivos.' });
     }
     devices.push(dev);
@@ -737,7 +737,8 @@ async function acaoValidate(env, { code, device }) {
     credits: u.creditos,
     premium: u.plano !== 'free',
     expira: u.expira_em || '',
-    codigo: u.codigo,
+    codigo: _membro || u.codigo,
+    membro: !!_membro,
   });
 }
 
@@ -1295,6 +1296,68 @@ PONTOS DE ATENÇÃO
   if (g.erro) return json({ error: g.erro, sobrecarga: !!g.sobrecarga }, g.sobrecarga ? 503 : 400);
   await env.DB.prepare('INSERT INTO entender_uso (codigo, criado_em) VALUES (?, ?)').bind(u.codigo, Math.floor(Date.now() / 1000)).run();
   return json({ text: String(g.texto || '').replace(/\*\*/g, '').trim() });
+}
+
+// ---------- Equipe na mesma conta ----------
+// Cada pessoa da equipe tem o próprio código (EQ-XXXXXX). No servidor ele vira o código do dono,
+// então créditos, histórico e links são os mesmos. Remover a pessoa invalida só o código dela.
+const EQUIPE_MAX = 3;
+let equipeTabelaOk = false;
+async function equipeTabela(env) {
+  if (equipeTabelaOk) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS equipe (membro_codigo TEXT PRIMARY KEY, dono_codigo TEXT, email TEXT, nome TEXT, criado_em TEXT)').run();
+  equipeTabelaOk = true;
+}
+async function equipeResolver(env, code) {
+  const c = String(code || '').toUpperCase().trim();
+  if (!/^EQ-[A-Z0-9]{6}$/.test(c)) return null;
+  await equipeTabela(env);
+  return await env.DB.prepare('SELECT * FROM equipe WHERE membro_codigo = ?').bind(c).first();
+}
+async function equipeContar(env, dono) {
+  await equipeTabela(env);
+  const r = await env.DB.prepare('SELECT COUNT(*) n FROM equipe WHERE dono_codigo = ?').bind(dono).first();
+  return (r && r.n) || 0;
+}
+async function acaoEquipeListar(env, { code, _membro }) {
+  if (_membro) return json({ ok: true, membro: true, itens: [] });
+  const u = await porCodigo(env.DB, String(code || '').toUpperCase().trim());
+  if (!u) return json({ ok: false, motivo: 'Entre na sua conta.' });
+  await equipeTabela(env);
+  const b = await env.DB.prepare('SELECT email, nome, criado_em FROM equipe WHERE dono_codigo = ? ORDER BY criado_em').bind(u.codigo).all();
+  return json({ ok: true, itens: (b.results || []), max: EQUIPE_MAX, pode: u.plano !== 'free' });
+}
+async function acaoEquipeConvidar(env, { code, _membro, email, nome }) {
+  if (_membro) return json({ ok: false, motivo: 'Só quem criou a conta pode convidar.' });
+  const u = await porCodigo(env.DB, String(code || '').toUpperCase().trim());
+  if (!u) return json({ ok: false, motivo: 'Entre na sua conta.' });
+  if (u.plano === 'free') return json({ ok: false, pro: true, motivo: 'Equipe faz parte dos planos pagos. Compre um pacote para convidar pessoas.' });
+  const e = normalizarEmail(email);
+  if (!emailValido(e)) return json({ ok: false, motivo: 'Digite um email válido.' });
+  if (e === normalizarEmail(u.email)) return json({ ok: false, motivo: 'Esse é o seu próprio email.' });
+  await equipeTabela(env);
+  const ja = await env.DB.prepare('SELECT membro_codigo FROM equipe WHERE dono_codigo = ? AND email = ?').bind(u.codigo, e).first();
+  if (!ja && await equipeContar(env, u.codigo) >= EQUIPE_MAX) return json({ ok: false, motivo: 'Sua equipe já tem ' + EQUIPE_MAX + ' pessoas. Remova alguém para convidar outra.' });
+  const mc = ja ? ja.membro_codigo : novoCodigo('EQ');
+  const n = String(nome || '').trim().slice(0, 60);
+  if (!ja) await env.DB.prepare('INSERT INTO equipe (membro_codigo, dono_codigo, email, nome, criado_em) VALUES (?, ?, ?, ?, ?)').bind(mc, u.codigo, e, n, new Date().toISOString()).run();
+  const link = APP_URL + (APP_URL.indexOf('?') > -1 ? '&' : '?') + 'c=' + encodeURIComponent(mc);
+  const html = '<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #eee;border-radius:16px;overflow:hidden">'
+    + '<div style="background:' + AZUL + ';color:#ffffff;padding:22px 24px;font-size:20px;font-weight:bold">Você foi convidado para o Briefly</div>'
+    + '<div style="padding:24px;color:#333;font-size:15px;line-height:1.6">' + (n ? 'Oi, ' + esc(n) + '! ' : 'Oi! ') + esc(u.email) + ' adicionou você à equipe no Briefly. Vocês vão usar os mesmos créditos e ver as mesmas propostas.'
+    + '<div style="margin:22px 0"><a href="' + link + '" style="background:#0e0d0c;color:#ffffff;text-decoration:none;padding:14px 22px;border-radius:999px;font-weight:bold;display:inline-block">Entrar no Briefly</a></div>'
+    + '<div style="font-size:13px;color:#777">Ou abra briefly.app.br/app e use o código <b style="font-family:monospace;color:#0e0d0c">' + mc + '</b>.</div></div></div>';
+  try { await enviarEmail(env, { para: e, assunto: 'Você foi convidado para o Briefly', html }); }
+  catch (err) { return json({ ok: false, motivo: 'Não consegui enviar o email agora. Tente de novo em instantes.' }); }
+  return json({ ok: true });
+}
+async function acaoEquipeRemover(env, { code, _membro, email }) {
+  if (_membro) return json({ ok: false, motivo: 'Só quem criou a conta pode remover.' });
+  const u = await porCodigo(env.DB, String(code || '').toUpperCase().trim());
+  if (!u) return json({ ok: false, motivo: 'Entre na sua conta.' });
+  await equipeTabela(env);
+  await env.DB.prepare('DELETE FROM equipe WHERE dono_codigo = ? AND email = ?').bind(u.codigo, normalizarEmail(email)).run();
+  return json({ ok: true });
 }
 
 // Registra uma exportação. É a métrica que diz se a proposta virou algo
@@ -2312,6 +2375,10 @@ export default {
 
     // IP de quem chamou, dado pela Cloudflare (sobrescreve qualquer valor vindo no corpo).
     payload._ip = request.headers.get('CF-Connecting-IP') || '';
+    if (payload.code && /^EQ-/i.test(String(payload.code))) {
+      const m = await equipeResolver(env, payload.code);
+      if (m) { payload._membro = String(payload.code).toUpperCase().trim(); payload.code = m.dono_codigo; }
+    }
 
     // Compatibilidade: chamada antiga do Gemini, sem campo action
     const acao = payload.action || (payload.audio ? 'transcribe' : 'generate');
@@ -2329,6 +2396,9 @@ export default {
         case 'transcribe': return await acaoTranscribe(env, payload);
         case 'ler-precos': return await acaoLerPrecos(env, payload);
         case 'entender':   return await acaoEntender(env, payload);
+        case 'equipe-listar':   return await acaoEquipeListar(env, payload);
+        case 'equipe-convidar': return await acaoEquipeConvidar(env, payload);
+        case 'equipe-remover':  return await acaoEquipeRemover(env, payload);
         case 'checkout':   return await acaoCheckout(env, payload);
         case 'recover':    return await acaoRecover(env, payload);
         case 'exportou':   return await acaoExportou(env, payload);
