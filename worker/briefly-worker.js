@@ -1187,6 +1187,32 @@ async function acaoTranscribe(env, { audio }) {
   return json({ text: g.texto });
 }
 
+// Importa a tabela de preços de um arquivo (PDF, foto ou texto de planilha) e devolve em linhas simples.
+async function acaoLerPrecos(env, { code, arquivo, texto }) {
+  const u = await porCodigo(env.DB, String(code || '').toUpperCase().trim());
+  if (!u) return json({ error: 'Entre na sua conta para importar a tabela.' }, 401);
+  const partes = [{ text: 'Extraia a tabela de preços deste material.' }];
+  if (texto) {
+    partes.push({ text: 'CONTEÚDO DA PLANILHA:\n' + String(texto).slice(0, 30000) });
+  } else if (arquivo && arquivo.data) {
+    const mime = String(arquivo.mimeType || '').toLowerCase();
+    if (!/^(application\/pdf|image\/(png|jpe?g|webp|heic|heif))$/.test(mime)) return json({ error: 'Envie PDF, foto (JPG ou PNG) ou planilha.' }, 400);
+    if (String(arquivo.data).length > 11000000) return json({ error: 'Arquivo grande demais. Envie até uns 8 MB.' }, 413);
+    partes.push({ inline_data: { mime_type: mime, data: arquivo.data } });
+  } else {
+    return json({ error: 'Nenhum arquivo recebido.' }, 400);
+  }
+  const g = await gemini(env, {
+    systemInstruction: { parts: [{ text: 'Você lê tabelas de preços de profissionais brasileiros que vendem serviços (design, fotografia, vídeo, eventos, social media, sites, arquitetura). Devolva SOMENTE linhas no formato "Serviço: R$ valor" e, se houver, uma observação curta entre parênteses (ex: "Post para Instagram: R$ 80 (cada)", "Ensaio externo: R$ 800 (2h, 30 fotos)", "Hora técnica: R$ 120 (por hora)"). Use o formato brasileiro de moeda. Ignore textos que não sejam preço. Não invente valores. No máximo 40 linhas. Se não encontrar nenhum preço, responda exatamente: SEM PRECOS' }] },
+    contents: [{ parts: partes }],
+    generationConfig: { maxOutputTokens: 2000, temperature: 0 },
+  });
+  if (g.erro) return json({ error: g.erro, sobrecarga: !!g.sobrecarga }, g.sobrecarga ? 503 : 400);
+  const out = String(g.texto || '').replace(/```[a-z]*|```/g, '').trim();
+  if (!out || /SEM PRECOS/i.test(out)) return json({ error: 'Não encontrei preços nesse arquivo. Confira se é a sua tabela ou digite os valores.' }, 422);
+  return json({ text: out.split('\n').map(l => l.replace(/^[-*•\d.)\s]+/, '').trim()).filter(Boolean).slice(0, 40).join('\n') });
+}
+
 // Registra uma exportação. É a métrica que diz se a proposta virou algo
 // que o profissional realmente mandou ao cliente.
 async function acaoExportou(env, { code, formato }) {
@@ -2217,6 +2243,7 @@ export default {
         case 'generate-demo': return await acaoGenerateDemo(env, payload);
         case 'demo-guardar':  return await acaoDemoGuardar(env, payload);
         case 'transcribe': return await acaoTranscribe(env, payload);
+        case 'ler-precos': return await acaoLerPrecos(env, payload);
         case 'checkout':   return await acaoCheckout(env, payload);
         case 'recover':    return await acaoRecover(env, payload);
         case 'exportou':   return await acaoExportou(env, payload);
