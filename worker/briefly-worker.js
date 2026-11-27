@@ -1612,9 +1612,10 @@ async function acaoGerarOpcoes(env, payload) {
   if (!u) return json({ ok: false, error: 'Entre no Briefly de novo.' }, 401);
   if (u.status !== 'ativo') return json({ ok: false, error: 'Este código foi bloqueado.' }, 403);
   if (expirou(u.expira_em)) return json({ ok: false, error: 'Seus créditos expiraram.' }, 403);
-  // 3 opções = 1 crédito. Só 2 opções (esta + Essencial) = 2 créditos, como o dono definiu.
-  const dois = Number(payload.modo) === 2;
-  const precisa = dois ? 2 : 1;
+  // Cada opção a mais custa 1 crédito: o app manda quais versões quer (Recomendada e/ou Essencial).
+  let vars = Array.isArray(payload.variantes) ? payload.variantes.filter((v) => v === 'recomendada' || v === 'essencial') : ['recomendada', 'essencial'];
+  vars = [...new Set(vars)]; if (!vars.length) return json({ ok: false, error: 'Escolha pelo menos uma opção.' }, 400);
+  const precisa = vars.length;
   await debTabela(env);
   const debIds = [];
   const abertos = await env.DB.prepare("SELECT id FROM debitos WHERE codigo = ? AND estado = 'aberto' AND criado_em > ? ORDER BY criado_em DESC LIMIT ?").bind(codigo, Math.floor(Date.now() / 1000) - 900, precisa).all();
@@ -1629,11 +1630,12 @@ async function acaoGerarOpcoes(env, payload) {
   const usarTodos = async () => { for (const d of debIds) await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(d).run(); };
   const texto = msg.length >= 20 ? msg : 'Opções da proposta abaixo. O pedido original não está disponível; use a proposta base como referência.';
   try {
-    const vars = dois ? ['essencial'] : ['recomendada', 'essencial'];
     const res = await Promise.all(vars.map(async (v) => { const r = await gerarProposta(env, { ...payload, variante: v }, texto); const j = await r.json().catch(() => ({})); return r.status === 200 && j.text ? j.text : ''; }));
-    const a = dois ? '' : res[0], b = dois ? res[0] : res[1];
+    const out = {}; vars.forEach((v, i) => { out[v] = res[i]; });
+    const a = out.recomendada || '', b = out.essencial || '';
     if (!a && !b) { await devolverTodos(); return json({ ok: false, error: 'A IA não respondeu agora. Nenhum crédito foi cobrado. Tente de novo.' }, 503); }
-    await usarTodos();
+    // Cobra só as que saíram; devolve a que falhou.
+    for (let i = 0; i < vars.length; i++) { if (res[i]) await env.DB.prepare("UPDATE debitos SET estado = 'usado' WHERE id = ?").bind(debIds[i]).run(); else await devolverDebito(env, debIds[i], 'gerando'); }
     const uu = await porCodigo(env.DB, codigo);
     return json({ ok: true, recomendada: a, essencial: b, credits: uu ? uu.creditos : null });
   } catch (e) { await devolverTodos(); throw e; }
