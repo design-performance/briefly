@@ -1961,6 +1961,13 @@ async function acaoSync(env, { key, horas }) {
 // criadas sozinhas na primeira chamada.
 const GE_APP_URL = 'https://design-performance.github.io/gestordeeventos/app.html';
 const GE_TESTE_DIAS = 7;
+// Fase aberta: o Gestor é gratuito para todo mundo. Contas novas e contas de
+// teste viram 'livre', sem data para vencer. Para voltar ao modelo pago, troque
+// GE_GRATIS para false (as rotas de pagamento continuam funcionando).
+const GE_GRATIS = true;
+const GE_LIVRE_ATE = '31/12/2099';
+// Contagem anônima de uso (só tipo + dia, nenhum dado de pessoa ou evento).
+const GE_USO_TIPOS = new Set(['app_aberto', 'evento_criado', 'painel_aberto', 'diad_aberto', 'backup_drive', 'relatorio', 'importou_agenda']);
 const GE_MAX_DEVICES = 3;
 const GE_COR = '#12a594';
 // Links de pagamento do Asaas que já existem para o Gestor.
@@ -1972,6 +1979,7 @@ async function geTabelas(env) {
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS ge_usuarios (email TEXT PRIMARY KEY, codigo TEXT UNIQUE, plano TEXT, expira_em TEXT, devices TEXT DEFAULT '', status TEXT DEFAULT 'ativo', criado_em TEXT, atualizado_em TEXT)"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS ge_logins (token TEXT PRIMARY KEY, email TEXT, expira_em TEXT, usado INTEGER DEFAULT 0)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS ge_uso (dia TEXT, tipo TEXT, n INTEGER DEFAULT 0, PRIMARY KEY (dia, tipo))'),
   ]);
   geTabelasOk = true;
 }
@@ -2030,8 +2038,8 @@ async function geEntrar(env, { email }) {
   if (!u) {
     const agora = new Date().toISOString();
     await env.DB.prepare(
-      "INSERT INTO ge_usuarios (email, codigo, plano, expira_em, devices, status, criado_em, atualizado_em) VALUES (?, ?, 'teste', ?, '', 'ativo', ?, ?)"
-    ).bind(e, novoCodigo('GE'), somarDias(GE_TESTE_DIAS), agora, agora).run();
+      "INSERT INTO ge_usuarios (email, codigo, plano, expira_em, devices, status, criado_em, atualizado_em) VALUES (?, ?, ?, ?, '', 'ativo', ?, ?)"
+    ).bind(e, novoCodigo('GE'), GE_GRATIS ? 'livre' : 'teste', GE_GRATIS ? GE_LIVRE_ATE : somarDias(GE_TESTE_DIAS), agora, agora).run();
     u = await gePorEmail(env.DB, e);
     novo = true;
   }
@@ -2040,12 +2048,14 @@ async function geEntrar(env, { email }) {
   const link = await geNovoLink(env, e);
   await enviarEmail(env, {
     para: e,
-    assunto: novo ? 'Seu teste do Gestor de Eventos começou' : 'Seu link para entrar no Gestor de Eventos',
+    assunto: novo ? (GE_GRATIS ? 'Sua conta no Gestor de Eventos está pronta' : 'Seu teste do Gestor de Eventos começou') : 'Seu link para entrar no Gestor de Eventos',
     html: geCorpoEmail({
-      chapeu: novo ? '7 DIAS GRÁTIS' : 'ENTRAR',
+      chapeu: novo ? (GE_GRATIS ? 'GRÁTIS' : '7 DIAS GRÁTIS') : 'ENTRAR',
       titulo: novo ? 'Sua conta está pronta.' : 'Seu link de acesso.',
       texto: novo
-        ? `Toque no botão para entrar. Seu teste vai até ${u.expira_em}, sem cartão. Se trocar de aparelho, é só pedir um link novo com este mesmo e-mail.`
+        ? (GE_GRATIS
+          ? `Toque no botão para entrar. O Gestor de Eventos está aberto e gratuito, sem cartão. Se trocar de aparelho, é só pedir um link novo com este mesmo e-mail.`
+          : `Toque no botão para entrar. Seu teste vai até ${u.expira_em}, sem cartão. Se trocar de aparelho, é só pedir um link novo com este mesmo e-mail.`)
         : `Toque no botão para entrar. Seu código de sempre é ${u.codigo}.`,
       link,
       botao: 'Entrar no Gestor de Eventos',
@@ -2077,6 +2087,11 @@ async function geValidate(env, { code, device }) {
   if (!u) return json({ valid: false, motivo: 'Código não encontrado.' });
   if (u.status !== 'ativo') return json({ valid: false, bloqueado: true, motivo: 'Este acesso foi bloqueado.' });
 
+  if (GE_GRATIS && u.plano === 'teste') {
+    await env.DB.prepare("UPDATE ge_usuarios SET plano = 'livre', expira_em = ?, atualizado_em = ? WHERE codigo = ?")
+      .bind(GE_LIVRE_ATE, new Date().toISOString(), codigo).run();
+    u.plano = 'livre'; u.expira_em = GE_LIVRE_ATE;
+  }
   const dev = String(device || '').trim();
   const devices = String(u.devices || '').split(',').filter(Boolean);
   if (dev && !devices.includes(dev)) {
@@ -2086,6 +2101,16 @@ async function geValidate(env, { code, device }) {
       .bind(devices.join(','), new Date().toISOString(), codigo).run();
   }
   return json({ valid: true, email: u.email, codigo: u.codigo, plano: u.plano, expira: u.expira_em, vencido: expirou(u.expira_em) });
+}
+
+// Contagem anônima: só soma +1 no tipo do dia. Não guarda e-mail, código, IP nem conteúdo.
+async function geUso(env, { tipo }) {
+  const t = String(tipo || '');
+  if (!GE_USO_TIPOS.has(t)) return json({ ok: false }, 400);
+  await geTabelas(env);
+  const dia = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+  await env.DB.prepare('INSERT INTO ge_uso (dia, tipo, n) VALUES (?, ?, 1) ON CONFLICT(dia, tipo) DO UPDATE SET n = n + 1').bind(dia, t).run();
+  return json({ ok: true });
 }
 
 // Qual plano do Gestor é este pagamento? null = não é do Gestor.
@@ -2849,6 +2874,9 @@ async function protecao(env, request, acao, p) {
     } else if (!(await limite(env, 'tr-ip:' + ip, 6, 3600))) return devagar();
   }
 
+  // Contagem de uso do Gestor: no máximo 120 por IP por hora (evita inflar os números).
+  if (acao === 'ge-uso' && !(await limite(env, 'geuso:' + ip, 120, 3600))) return json({ ok: false }, 429);
+
   // Cliente no link: no máximo 10 respostas por proposta por hora.
   if (ACOES_CLIENTE.has(acao) && !(await limite(env, 'cli:' + String(p.id || '') + ':' + ip, 10, 3600))) return devagar();
 
@@ -2948,6 +2976,7 @@ export default {
         case 'ge-entrar':      return await geEntrar(env, payload);
         case 'ge-login-token': return await geLoginToken(env, payload);
         case 'ge-validate':    return await geValidate(env, payload);
+        case 'ge-uso':         return await geUso(env, payload);
         case 'link-salvar':    return await linkSalvar(env, payload);
         case 'link-ver':       return await linkVer(env, payload);
         case 'link-aprovar':   return await linkAprovar(env, payload);
