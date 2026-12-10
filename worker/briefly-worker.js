@@ -2080,7 +2080,7 @@ async function geLoginPin(env, { email, pin, device }) {
   const p = String(pin || '').replace(/\D/g, '');
   if (!emailValido(e) || p.length !== 6) return json({ valid: false, motivo: 'Digite o código de 6 números que chegou no e-mail.' });
   // 5 tentativas a cada 15 minutos por e-mail: impede adivinhar o código.
-  if (!(await limite(env, 'gepin:' + e, 5, 900))) return json({ valid: false, motivo: 'Muitas tentativas. Espere alguns minutos ou peça um código novo.' });
+  if (!(await limiteEstrito(env, 'gepin:' + e, 5, 900))) return json({ valid: false, motivo: 'Muitas tentativas. Espere alguns minutos ou peça um código novo.' });
   const l = await env.DB.prepare('SELECT token, pin_expira FROM ge_logins WHERE email = ? AND pin = ? AND usado = 0').bind(e, p).first();
   if (!l) return json({ valid: false, motivo: 'Código incorreto. Confira o último e-mail que enviamos.' });
   if (new Date(l.pin_expira) < new Date()) return json({ valid: false, motivo: 'Este código expirou. Peça um novo.' });
@@ -2848,6 +2848,21 @@ async function limite(env, chave, max, segundos) {
     return true;
   } catch (e) { return true; }
 }
+// Igual ao limite, mas se o banco falhar, bloqueia (usado onde errar para o lado aberto é perigoso, como o código de 6 números).
+async function limiteEstrito(env, chave, max, segundos) {
+  try {
+    await limTabela(env);
+    const agora = Math.floor(Date.now() / 1000);
+    const r = await env.DB.prepare('SELECT n, inicio FROM limites WHERE chave = ?').bind(chave).first();
+    if (!r || agora - r.inicio >= segundos) {
+      await env.DB.prepare('INSERT INTO limites (chave, n, inicio) VALUES (?, 1, ?) ON CONFLICT(chave) DO UPDATE SET n = 1, inicio = excluded.inicio').bind(chave, agora).run();
+      return true;
+    }
+    if (r.n >= max) return false;
+    await env.DB.prepare('UPDATE limites SET n = n + 1 WHERE chave = ?').bind(chave).run();
+    return true;
+  } catch (e) { return false; }
+}
 // Só consulta, sem contar.
 async function estourou(env, chave, max, segundos) {
   try {
@@ -2903,7 +2918,7 @@ async function protecao(env, request, acao, p) {
   // Contagem de uso do Gestor: no máximo 120 por IP por hora (evita inflar os números).
   if (acao === 'ge-uso' && !(await limite(env, 'geuso:' + ip, 120, 3600))) return json({ ok: false }, 429);
   // Código do e-mail: no máximo 30 tentativas por IP por hora (além do limite por e-mail).
-  if (acao === 'ge-login-pin' && !(await limite(env, 'gepinip:' + ip, 30, 3600))) return devagar();
+  if (acao === 'ge-login-pin' && !(await limiteEstrito(env, 'gepinip:' + ip, 30, 3600))) return devagar();
 
   // Cliente no link: no máximo 10 respostas por proposta por hora.
   if (ACOES_CLIENTE.has(acao) && !(await limite(env, 'cli:' + String(p.id || '') + ':' + ip, 10, 3600))) return devagar();
