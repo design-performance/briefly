@@ -1981,6 +1981,10 @@ async function geTabelas(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS ge_logins (token TEXT PRIMARY KEY, email TEXT, expira_em TEXT, usado INTEGER DEFAULT 0)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS ge_uso (dia TEXT, tipo TEXT, n INTEGER DEFAULT 0, PRIMARY KEY (dia, tipo))'),
   ]);
+  // Código de 6 números (entrar em outro aparelho, como o computador). Colunas novas em tabela antiga.
+  for (const col of ['pin TEXT', 'pin_expira TEXT']) {
+    try { await env.DB.prepare('ALTER TABLE ge_logins ADD COLUMN ' + col).run(); } catch (e) {}
+  }
   geTabelasOk = true;
 }
 
@@ -2004,15 +2008,17 @@ function somarMeses(base, n) {
   return dataBR(d);
 }
 
-function geCorpoEmail({ chapeu, titulo, texto, link, botao }) {
+function geCorpoEmail({ chapeu, titulo, texto, link, botao, pin }) {
   return `<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;background:#fff">
 <div style="background:#0e0d0c;padding:40px 48px;text-align:center"><span style="font-weight:bold;font-size:22px;color:#f7f6f3">Gestor de Eventos</span></div>
 <div style="padding:48px">
 <div style="font-size:13px;color:${GE_COR};text-transform:uppercase;letter-spacing:2px;font-weight:bold;margin-bottom:12px">${chapeu}</div>
 <div style="font-size:28px;color:#0e0d0c;font-weight:bold;margin-bottom:16px">${titulo}</div>
 <div style="font-size:15px;color:#666;line-height:1.7;margin-bottom:32px">${texto}</div>
+${pin ? `<div style="text-align:center;margin-bottom:28px"><div style="font-size:12px;color:#888;text-transform:uppercase;letter-spacing:2px;margin-bottom:10px">Seu código de acesso</div><div style="display:inline-block;background:#f3f2ee;border-radius:16px;padding:16px 28px;font-family:'Courier New',monospace;font-size:36px;font-weight:bold;letter-spacing:10px;color:#0e0d0c">${pin}</div><div style="font-size:13px;color:#888;margin-top:10px">Digite no app, em qualquer aparelho (celular ou computador).</div></div>
+<div style="text-align:center;font-size:13px;color:#999;margin-bottom:14px">ou, neste aparelho:</div>` : ''}
 <div style="text-align:center;margin-bottom:28px"><a href="${link}" style="background:${GE_COR};color:#0e0d0c;padding:16px 32px;border-radius:999px;text-decoration:none;font-weight:bold;font-size:16px;display:inline-block">${botao}</a></div>
-<div style="font-size:13px;color:#999;line-height:1.6">O link vale por 7 dias e funciona uma vez. Se você não pediu, ignore este e-mail.</div>
+<div style="font-size:13px;color:#999;line-height:1.6">${pin ? 'O código vale por 30 minutos e o link por 7 dias. Cada um funciona uma vez.' : 'O link vale por 7 dias e funciona uma vez.'} Se você não pediu, ignore este e-mail.</div>
 </div>
 <div style="border-top:1px solid #eee;padding:24px;text-align:center"><span style="font-size:12px;color:#aaa">Gestor de Eventos · agenda e finanças de quem produz eventos</span></div></div>`;
 }
@@ -2021,8 +2027,12 @@ async function geNovoLink(env, email) {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   const token = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   const expira = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
-  await env.DB.prepare('INSERT INTO ge_logins (token, email, expira_em, usado) VALUES (?, ?, ?, 0)').bind(token, email, expira).run();
-  return GE_APP_URL + '?acesso=' + token;
+  const pin = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+  const pinExpira = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  // Um código novo invalida os códigos anteriores desta pessoa (o link continua valendo).
+  await env.DB.prepare('UPDATE ge_logins SET pin = NULL WHERE email = ? AND pin IS NOT NULL').bind(email).run();
+  await env.DB.prepare('INSERT INTO ge_logins (token, email, expira_em, usado, pin, pin_expira) VALUES (?, ?, ?, 0, ?, ?)').bind(token, email, expira, pin, pinExpira).run();
+  return { link: GE_APP_URL + '?acesso=' + token, pin };
 }
 
 // Um botão só: quem é novo ganha o teste de 7 dias; quem já tem conta recebe o link.
@@ -2045,7 +2055,7 @@ async function geEntrar(env, { email }) {
   }
   if (u.status !== 'ativo') return json({ ok: false, motivo: 'Este cadastro está bloqueado.' });
 
-  const link = await geNovoLink(env, e);
+  const { link, pin } = await geNovoLink(env, e);
   await enviarEmail(env, {
     para: e,
     assunto: novo ? (GE_GRATIS ? 'Sua conta no Gestor de Eventos está pronta' : 'Seu teste do Gestor de Eventos começou') : 'Seu link para entrar no Gestor de Eventos',
@@ -2054,14 +2064,30 @@ async function geEntrar(env, { email }) {
       titulo: novo ? 'Sua conta está pronta.' : 'Seu link de acesso.',
       texto: novo
         ? (GE_GRATIS
-          ? `Toque no botão para entrar. O Gestor de Eventos está aberto e gratuito, sem cartão. Se trocar de aparelho, é só pedir um link novo com este mesmo e-mail.`
+          ? `Digite o código abaixo no app ou toque no botão. O Gestor de Eventos está aberto e gratuito, sem cartão. Para entrar em outro aparelho, é só pedir um código novo com este mesmo e-mail.`
           : `Toque no botão para entrar. Seu teste vai até ${u.expira_em}, sem cartão. Se trocar de aparelho, é só pedir um link novo com este mesmo e-mail.`)
-        : `Toque no botão para entrar. Seu código de sempre é ${u.codigo}.`,
-      link,
+        : `Digite o código abaixo no app ou toque no botão para entrar.`,
+      link, pin,
       botao: 'Entrar no Gestor de Eventos',
     }),
   });
   return json({ ok: true, novo });
+}
+
+async function geLoginPin(env, { email, pin, device }) {
+  await geTabelas(env);
+  const e = normalizarEmail(String(email || '').toLowerCase().trim());
+  const p = String(pin || '').replace(/\D/g, '');
+  if (!emailValido(e) || p.length !== 6) return json({ valid: false, motivo: 'Digite o código de 6 números que chegou no e-mail.' });
+  // 5 tentativas a cada 15 minutos por e-mail: impede adivinhar o código.
+  if (!(await limite(env, 'gepin:' + e, 5, 900))) return json({ valid: false, motivo: 'Muitas tentativas. Espere alguns minutos ou peça um código novo.' });
+  const l = await env.DB.prepare('SELECT token, pin_expira FROM ge_logins WHERE email = ? AND pin = ? AND usado = 0').bind(e, p).first();
+  if (!l) return json({ valid: false, motivo: 'Código incorreto. Confira o último e-mail que enviamos.' });
+  if (new Date(l.pin_expira) < new Date()) return json({ valid: false, motivo: 'Este código expirou. Peça um novo.' });
+  await env.DB.prepare('UPDATE ge_logins SET usado = 1, pin = NULL WHERE token = ?').bind(l.token).run();
+  const u = await gePorEmail(env.DB, e);
+  if (!u) return json({ valid: false, motivo: 'Cadastro não encontrado.' });
+  return geValidate(env, { code: u.codigo, device });
 }
 
 async function geLoginToken(env, { token, device }) {
@@ -2152,7 +2178,7 @@ async function geAtivar(env, { pagamentoId, email, plano, valor, origem }) {
   }
 
   try {
-    const link = await geNovoLink(env, e);
+    const { link } = await geNovoLink(env, e);
     await enviarEmail(env, {
       para: e,
       assunto: 'Pagamento confirmado · Gestor de Eventos',
@@ -2876,6 +2902,8 @@ async function protecao(env, request, acao, p) {
 
   // Contagem de uso do Gestor: no máximo 120 por IP por hora (evita inflar os números).
   if (acao === 'ge-uso' && !(await limite(env, 'geuso:' + ip, 120, 3600))) return json({ ok: false }, 429);
+  // Código do e-mail: no máximo 30 tentativas por IP por hora (além do limite por e-mail).
+  if (acao === 'ge-login-pin' && !(await limite(env, 'gepinip:' + ip, 30, 3600))) return devagar();
 
   // Cliente no link: no máximo 10 respostas por proposta por hora.
   if (ACOES_CLIENTE.has(acao) && !(await limite(env, 'cli:' + String(p.id || '') + ':' + ip, 10, 3600))) return devagar();
@@ -2975,6 +3003,7 @@ export default {
         case 'admin-reenviar': return await acaoAdminReenviar(env, payload);
         case 'ge-entrar':      return await geEntrar(env, payload);
         case 'ge-login-token': return await geLoginToken(env, payload);
+        case 'ge-login-pin':   return await geLoginPin(env, payload);
         case 'ge-validate':    return await geValidate(env, payload);
         case 'ge-uso':         return await geUso(env, payload);
         case 'link-salvar':    return await linkSalvar(env, payload);
