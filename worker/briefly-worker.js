@@ -138,6 +138,11 @@ function corpoEmail({ titulo, chapeu, texto, codigo, rodape, cor }) {
 <div style="text-align:center"><a href="${link}" style="background:${c};color:#ffffff;padding:16px 32px;border-radius:999px;text-decoration:none;font-weight:bold;font-size:16px;display:inline-block">Entrar no Briefly</a>
 <div style="font-size:12px;color:#aaa;margin-top:14px">O botão já leva seu acesso liberado. Não precisa digitar nada.</div></div>
 </div>
+<div style="margin:0 48px 32px;background:#1f3dff;border-radius:16px;padding:20px 22px">
+<div style="font-size:11px;color:#c9d2ff;text-transform:uppercase;letter-spacing:2px;font-weight:bold;margin-bottom:8px">Novo, do mesmo criador</div>
+<div style="font-size:18px;color:#ffffff;font-weight:bold;margin-bottom:6px">CRI<span style="background:#d4ff3a;color:#1f3dff;border-radius:6px;padding:0 5px;margin-left:1px">OU</span></div>
+<div style="font-size:14px;color:#e6eaff;line-height:1.6;margin-bottom:14px">Fechou o projeto e precisa do post para divulgar? O Criou faz posts e stories com a cara da sua marca. Grátis, sem cartão.</div>
+<a href="https://crioudesign.com.br/?utm_source=briefly&amp;utm_medium=email" style="background:#d4ff3a;color:#0e0d0c;padding:10px 18px;border-radius:999px;text-decoration:none;font-weight:bold;font-size:14px;display:inline-block">Criar grátis</a></div>
 <div style="border-top:1px solid #eee;padding:24px;text-align:center">
 <span style="font-size:12px;color:#aaa">Briefly - Propostas para quem vive de projetos</span></div></div>`;
 }
