@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
 // Briefly + Gestor de Eventos — Worker único (Cloudflare)
 // Gemini (IA), Brevo (email), Asaas (pagamento ativo), Mercado Pago (reserva).
 //
@@ -2927,6 +2928,31 @@ async function protecao(env, request, acao, p) {
 }
 
 // ---------- entrada ----------
+
+// ---------- Correio interno ----------
+// Outros Workers desta conta (o Criou) mandam e-mail pelo Brevo do Briefly por aqui.
+// Só é alcançável por service binding (RPC): não existe rota pública para isso.
+export class Correio extends WorkerEntrypoint {
+  async enviar({ para, assunto, html, texto, nome, responder } = {}) {
+    const email = String(para || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) throw new Error('destinatário inválido');
+    if (!assunto || String(assunto).length > 200 || !html || String(html).length > 100000) throw new Error('mensagem inválida');
+    const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'api-key': this.env.BREVO_API_KEY },
+      body: JSON.stringify({
+        sender: { name: String(nome || 'Briefly').slice(0, 60), email: REMETENTE.email },
+        to: [{ email }],
+        ...(responder ? { replyTo: { email: String(responder).slice(0, 254) } } : {}),
+        subject: String(assunto),
+        htmlContent: String(html),
+        ...(texto ? { textContent: String(texto).slice(0, 20000) } : {}),
+      }),
+    });
+    if (!r.ok) throw new Error('Brevo ' + r.status + ': ' + (await r.text()).slice(0, 200));
+    return { ok: true };
+  }
+}
 
 export default {
   async fetch(request, env, ctx) {
