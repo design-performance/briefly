@@ -728,12 +728,12 @@ async function acaoSignup(env, { email, device, ref }) {
 // ---------- Proposta sem cadastro (demonstração) ----------
 // A pessoa gera UMA proposta sem email. Para baixar o PDF ou enviar o link,
 // ela se cadastra; a proposta vai junto para a conta e conta como 1 das 5 grátis.
-const DEMO_POR_IP_DIA = 2;
+const DEMO_POR_IP_DIA = 6; // no 4G várias pessoas saem pelo mesmo IP da operadora
 const DEMO_TOTAL_DIA = 300;
 let demoTabelaOk = false;
 async function demoTabela(env) {
   if (demoTabelaOk) return;
-  await env.DB.prepare('CREATE TABLE IF NOT EXISTS demos (device TEXT PRIMARY KEY, ip TEXT, criado_em INTEGER, item TEXT, codigo TEXT, estado TEXT)').run();
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS demos (device TEXT PRIMARY KEY, ip TEXT, criado_em INTEGER, item TEXT, codigo TEXT, estado TEXT, origem TEXT, erro TEXT)').run();
   demoTabelaOk = true;
 }
 function devLimpo(d) { return String(d || '').replace(/[^0-9a-z_-]/gi, '').slice(0, 64); }
@@ -755,13 +755,14 @@ async function acaoGenerateDemo(env, payload) {
   const total = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE criado_em > ? AND estado != 'erro'").bind(desde).first();
   if (total && total.n >= DEMO_TOTAL_DIA) return json({ error: 'O teste sem cadastro bateu o limite de hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
   const agora = Math.floor(Date.now() / 1000);
-  await env.DB.prepare("INSERT INTO demos (device, ip, criado_em, estado) VALUES (?, ?, ?, 'gerando') ON CONFLICT(device) DO UPDATE SET ip = excluded.ip, criado_em = excluded.criado_em, estado = 'gerando'").bind(dev, ip, agora).run();
+  const origem = String(payload.ref || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || null;
+  await env.DB.prepare("INSERT INTO demos (device, ip, criado_em, estado, origem) VALUES (?, ?, ?, 'gerando', ?) ON CONFLICT(device) DO UPDATE SET ip = excluded.ip, criado_em = excluded.criado_em, estado = 'gerando', origem = excluded.origem").bind(dev, ip, agora, origem).run();
   try {
     const r = await gerarProposta(env, payload, msg);
-    await env.DB.prepare('UPDATE demos SET estado = ? WHERE device = ?').bind(r.status === 200 ? 'gerada' : 'erro', dev).run();
+    await env.DB.prepare('UPDATE demos SET estado = ?, erro = ? WHERE device = ?').bind(r.status === 200 ? 'gerada' : 'erro', r.status === 200 ? null : 'http ' + r.status, dev).run();
     return r;
   } catch (e) {
-    await env.DB.prepare("UPDATE demos SET estado = 'erro' WHERE device = ?").bind(dev).run();
+    await env.DB.prepare("UPDATE demos SET estado = 'erro', erro = ? WHERE device = ?").bind(String((e && e.message) || e).slice(0, 200), dev).run();
     throw e;
   }
 }
