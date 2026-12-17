@@ -1162,6 +1162,7 @@ Não existe número fixo de etapas. A quantidade segue o tamanho real do que o c
 - Projeto grande ou longo (sistema, aplicativo, evento grande, obra, várias frentes ao mesmo tempo): 6 a 10 etapas
 Cada etapa é um momento real do trabalho, com uma entrega ou uma decisão do cliente. Não quebre uma etapa em várias só para encher a lista. Nunca passe de 10.
 A soma das durações deve dar um prazo total realista para esse serviço.
+Se o cliente disse o prazo, respeite exatamente as palavras dele: "15 dias" continua "15 dias" (não vira "15 dias úteis"), "1 semana" continua "1 semana". Se o prazo pedido for apertado ou ficar a dúvida entre dias corridos e úteis, mantenha o que ele disse e coloque a dúvida nas perguntas para o cliente.
 Liste cada etapa em uma linha no formato:
 [Número]. [Nome da Etapa] | [Duração] | [Descrição curta]
 Exemplo (serviço pequeno, 4 etapas):
