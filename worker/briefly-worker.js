@@ -700,8 +700,8 @@ async function acaoSignup(env, { email, device, ref }) {
     const agora = new Date().toISOString();
     await env.DB.prepare(
       `INSERT INTO usuarios (email, codigo, plano, creditos, expira_em, devices, status, total_gerado, criado_em, atualizado_em, device_origem, origem)
-       VALUES (?, ?, 'free', 5, ?, '', 'ativo', 0, ?, ?, ?, ?)`
-    ).bind(e, codigo, daquiAUmAno(), agora, agora, dev, String(ref || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 40) || null).run();
+       VALUES (?, ?, 'free', ?, ?, '', 'ativo', 0, ?, ?, ?, ?)`
+    ).bind(e, codigo, (await promoStatus(env)).creditos, daquiAUmAno(), agora, agora, dev, String(ref || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 40) || null).run();
     await demoVincular(env, devLimpo(dev), codigo);
     u = await porEmail(env.DB, e);
     primeiroAcesso = true;
@@ -745,15 +745,15 @@ async function acaoGenerateDemo(env, payload) {
   if (!dev) return json({ error: 'Recarregue a página e tente de novo.' }, 400);
   await demoTabela(env);
   const ja = await env.DB.prepare('SELECT estado FROM demos WHERE device = ?').bind(dev).first();
-  if (ja && ja.estado !== 'erro') return json({ error: 'Você já gerou a proposta de teste. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 409);
+  if (ja && ja.estado !== 'erro') return json({ error: 'Você já gerou a proposta de teste. Cadastre seu email para continuar: as primeiras propostas são grátis.', jaUsou: true }, 409);
   const ip = String(payload._ip || '');
   const desde = Math.floor(Date.now() / 1000) - 86400;
   if (ip) {
     const n = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE ip = ? AND criado_em > ? AND estado != 'erro'").bind(ip, desde).first();
-    if (n && n.n >= DEMO_POR_IP_DIA) return json({ error: 'Muitos testes nesta rede hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
+    if (n && n.n >= DEMO_POR_IP_DIA) return json({ error: 'Muitos testes nesta rede hoje. Cadastre seu email para continuar: as primeiras propostas são grátis.', jaUsou: true }, 429);
   }
   const total = await env.DB.prepare("SELECT COUNT(*) n FROM demos WHERE criado_em > ? AND estado != 'erro'").bind(desde).first();
-  if (total && total.n >= DEMO_TOTAL_DIA) return json({ error: 'O teste sem cadastro bateu o limite de hoje. Cadastre seu email para continuar: são 5 propostas grátis.', jaUsou: true }, 429);
+  if (total && total.n >= DEMO_TOTAL_DIA) return json({ error: 'O teste sem cadastro bateu o limite de hoje. Cadastre seu email para continuar: as primeiras propostas são grátis.', jaUsou: true }, 429);
   const agora = Math.floor(Date.now() / 1000);
   const origem = String(payload.ref || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || null;
   await env.DB.prepare("INSERT INTO demos (device, ip, criado_em, estado, origem) VALUES (?, ?, ?, 'gerando', ?) ON CONFLICT(device) DO UPDATE SET ip = excluded.ip, criado_em = excluded.criado_em, estado = 'gerando', origem = excluded.origem").bind(dev, ip, agora, origem).run();
@@ -2961,6 +2961,22 @@ export class Correio extends WorkerEntrypoint {
   }
 }
 
+
+// ---------- Promoção de lançamento: 10 créditos para os 100 primeiros ----------
+// Conta cadastros novos a partir de PROMO_INICIO. Enquanto houver vaga, a conta
+// nova nasce com PROMO_CREDITOS; depois volta sozinha para FREE_CREDITOS.
+// O site lê GET /promo para mostrar o número certo e quantas vagas restam.
+const FREE_CREDITOS = 5;
+const PROMO_CREDITOS = 10;
+const PROMO_VAGAS = 100;
+const PROMO_INICIO = '2026-12-26T00:00:00.000Z';
+async function promoStatus(env) {
+  const r = await env.DB.prepare('SELECT COUNT(*) n FROM usuarios WHERE criado_em >= ?').bind(PROMO_INICIO).first();
+  const usadas = (r && r.n) || 0;
+  const restam = Math.max(PROMO_VAGAS - usadas, 0);
+  return { ativa: restam > 0, restam, vagas: PROMO_VAGAS, creditos: restam > 0 ? PROMO_CREDITOS : FREE_CREDITOS };
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
@@ -2999,6 +3015,11 @@ export default {
     // Domínio próprio (ex: p.briefly.app.br/joander-santos-k7x92m): sem o /p/ no caminho.
     if (request.method === 'GET' && url.hostname.indexOf('workers.dev') < 0 && /^\/[a-z0-9-]+$/i.test(url.pathname) && url.pathname.length > 8) return await linkPrevia(env, url.pathname.slice(1).split('-').pop().replace(/[^a-z0-9]/gi, ''));
     if (request.method === 'GET' && url.pathname.indexOf('/og/') === 0) return await linkImagem(env, decodeURIComponent(url.pathname.slice(4)).replace(/[^a-z0-9]/gi, ''));
+
+    if (request.method === 'GET' && url.pathname === '/promo') {
+      const st = await promoStatus(env);
+      return new Response(JSON.stringify(st), { headers: { ...CORS, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' } });
+    }
 
     if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
 
